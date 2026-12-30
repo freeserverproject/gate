@@ -60,7 +60,11 @@ const guideSidebar = [
         link: '/guide/bedrock',
       },
       {
-        text: 'GeyserLite',
+        text: 'Geyserite',
+        link: 'https://connect.minekube.com/geyserite/',
+      },
+      {
+        text: 'GeyserLite (retired)',
         link: '/geyserlite/',
       },
       {
@@ -300,14 +304,19 @@ export default defineConfig({
       { text: 'API & SDKs', link: '/developers/api/' },
       { text: 'Config', link: '/guide/config/' },
       { text: 'Downloads', link: '/guide/install/' },
-      { text: 'Extensions', link: '/extensions' },
       {
-        text: 'Blog',
-        link: 'https://connect.minekube.com/blog',
+        // This product's part of the changelog, the filter is in the address
+        text: 'Changelog',
+        link: 'https://connect.minekube.com/changelog/?product=gate',
       },
       {
-        text: 'Connect',
-        link: 'https://connect.minekube.com',
+        // In one menu, as the bar has no room for more links on small laptops
+        text: 'More',
+        items: [
+          { text: 'Extensions', link: '/extensions' },
+          { text: 'Blog', link: 'https://connect.minekube.com/blog' },
+          { text: 'Connect', link: 'https://connect.minekube.com' },
+        ],
       },
     ],
 

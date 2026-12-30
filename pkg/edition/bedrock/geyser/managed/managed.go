@@ -287,6 +287,13 @@ func (r *Runner) writeGeyserConfig(managed bconfig.ManagedGeyser) (string, error
 	// Generate Geyser config based on our existing example
 	// Use Gate's Geyser listen address as the remote address
 	// Default bedrock port is 19132 - can be overridden via configOverrides.bedrock.port
+	//
+	// The template deliberately carries no `transport`: the transport contract is
+	// applied to the merged config below (bconfig.EffectiveBedrockTransport), so
+	// it derives the WebRTC port from the operator's real bedrock.port instead of
+	// this constant. Geyser's newest builds default to NetherNet-only, and a
+	// config that leaves the transport out therefore serves no RakNet client while
+	// the configured UDP port still looks bound.
 	geyserConfig := fmt.Sprintf(`# Auto-generated Geyser config by Gate managed mode
 bedrock:
   port: 19132
@@ -352,12 +359,12 @@ config-version: 4
 		extractPort(r.cfg.GeyserListenAddr),
 		absKeyPath)
 
-	// Apply user config overrides if specified
-	if len(managed.ConfigOverrides) > 0 {
-		geyserConfig, err = r.applyConfigOverrides(geyserConfig, managed.ConfigOverrides)
-		if err != nil {
-			return "", fmt.Errorf("failed to apply config overrides: %w", err)
-		}
+	// Apply the operator's overrides and the managed transport contract. The
+	// contract runs even with no overrides: the rendered file must always name
+	// its transport, because Geyser's default is NetherNet-only as of 26.70.
+	geyserConfig, err = r.applyConfigOverrides(geyserConfig, managed.ConfigOverrides)
+	if err != nil {
+		return "", fmt.Errorf("failed to apply config overrides: %w", err)
 	}
 
 	if err := os.WriteFile(configPath, []byte(geyserConfig), 0o644); err != nil {
@@ -382,7 +389,8 @@ func extractPort(addr string) int {
 	return 25567 // Default
 }
 
-// applyConfigOverrides applies user-specified config overrides to the generated Geyser config
+// applyConfigOverrides applies user-specified config overrides to the generated
+// Geyser config and makes the managed Bedrock transport contract explicit.
 func (r *Runner) applyConfigOverrides(baseConfig string, overrides map[string]any) (string, error) {
 	// Parse the base config as YAML
 	var configMap map[string]any
@@ -393,8 +401,17 @@ func (r *Runner) applyConfigOverrides(baseConfig string, overrides map[string]an
 	// Apply overrides using deep merge
 	mergeConfigMaps(configMap, overrides)
 
+	// Never let Geyser's NetherNet-only default decide the transport of a config
+	// Gate writes itself: render `transport` (and a WebRTC port derived from the
+	// merged bedrock.port) or fail closed. See
+	// pkg/edition/bedrock/config/bedrock_transport.go.
+	effective, err := bconfig.EffectiveBedrockTransport(configMap)
+	if err != nil {
+		return "", fmt.Errorf("bedrock.managed.configOverrides: %w", err)
+	}
+
 	// Convert back to YAML
-	result, err := yaml.Marshal(configMap)
+	result, err := yaml.Marshal(effective)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal updated config: %w", err)
 	}
@@ -470,34 +487,34 @@ func download(ctx context.Context, url, dest string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("download failed: %s", resp.Status)
 	}
+	return replaceFromResponse(resp, dest)
+}
+
+// replaceFromResponse writes the response body to a temp file next to dest and
+// renames it over dest. The temp file is closed before the rename because
+// Windows refuses to rename a file that is still open (gate#1390).
+func replaceFromResponse(resp *http.Response, dest string) error {
 	tmp := dest + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
-		return err
+		return fmt.Errorf("creating temp file: %w", err)
 	}
-
-	// Write the file content
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		f.Close()      // Ensure file is closed on error
-		os.Remove(tmp) // Clean up temp file
-		return err
+	_, err = io.Copy(f, resp.Body)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()      // Ensure file is closed on error
-		os.Remove(tmp) // Clean up temp file
-		return err
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-
-	// Explicitly close file before rename (critical for Windows compatibility)
-	if err := f.Close(); err != nil {
-		os.Remove(tmp) // Clean up temp file
-		return err
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("writing temp file: %w", err)
 	}
-
 	if err := os.Rename(tmp, dest); err != nil {
-		os.Remove(tmp) // Clean up temp file if rename fails
-		return err
+		os.Remove(tmp)
+		return fmt.Errorf("moving temp file: %w", err)
 	}
+
 	// Set file modification time to server's Last-Modified if available
 	if lastModified := resp.Header.Get("Last-Modified"); lastModified != "" {
 		if serverTime, err := time.Parse(time.RFC1123, lastModified); err == nil {
@@ -558,39 +575,9 @@ func downloadIfNewer(ctx context.Context, url, path string) (bool, error) {
 		return false, fmt.Errorf("download failed: %s", resp.Status)
 	}
 
-	// Download the new version
-	tmp := path + ".tmp"
-	file, err := os.Create(tmp)
-	if err != nil {
-		return false, fmt.Errorf("creating temp file: %w", err)
+	if err := replaceFromResponse(resp, path); err != nil {
+		return false, err
 	}
-	defer file.Close()
-
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
-		return false, fmt.Errorf("writing file: %w", err)
-	}
-
-	if err := file.Sync(); err != nil {
-		return false, fmt.Errorf("syncing file: %w", err)
-	}
-
-	if err := os.Rename(tmp, path); err != nil {
-		return false, fmt.Errorf("moving temp file: %w", err)
-	}
-
-	// Set file modification time to server's Last-Modified if available
-	if lastModified := resp.Header.Get("Last-Modified"); lastModified != "" {
-		if serverTime, err := time.Parse(time.RFC1123, lastModified); err == nil {
-			os.Chtimes(path, serverTime, serverTime)
-		}
-	}
-
-	// Store ETag for future requests
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		storeETag(path, etag)
-	}
-
 	return true, nil
 }
 

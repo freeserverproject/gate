@@ -229,6 +229,129 @@ log:
       messages (flushQueuedPluginMessagesTo) - a Gate-side addition, not a port. No upstream behavior
       was ported, so the verified sync point is unchanged.
 
+  - date: 2026-11-07
+    kind: review
+    upstream_range: a7581821fb72a3eb5011f725d8876c91aa7843e1..843a47e2a38325309cd66133149fc9a984f76bb8
+    upstream_commit_count: 11
+    ported: none
+    summary: >-
+      Upstream check for the Gate AvailableCommands fail-open change (an undecodable backend command
+      tree closed the backend connection, kicking a modded Forge 1.20.1 player ~1 s after placement on
+      the Connect edge). PaperMC/Velocity@dev/3.0.0 still resolves to 843a47e2 - the same head and the
+      same 11 commits as the review entries above - so there was no new upstream work to assess. The
+      comparison this change needed: upstream AvailableCommandsPacket.decode builds the node list with
+      ArgumentPropertyRegistry.readIdentifier, which throws IllegalArgumentException("Argument type
+      identifier " + id + " unknown.") for any id outside its fixed vanilla table, and its node cycling
+      failure throws IllegalStateException. Upstream is therefore fail-closed in exactly the same way
+      and has no raw-frame fallback to port; Gate's change (AvailableCommands keeps the undecoded body
+      in Raw, Encode writes it verbatim, and the play session handler forwards it untouched instead of
+      closing) is a Gate-side addition for a topology upstream does not run: Gate is an extra proxy hop
+      in front of a server it did not author, so a command tree it cannot parse must not be a
+      session-fatal event. No upstream behavior was ported, so the verified sync point is unchanged.
+  - date: 2026-11-22
+    kind: review
+    upstream_range: a7581821fb72a3eb5011f725d8876c91aa7843e1..843a47e2a38325309cd66133149fc9a984f76bb8
+    upstream_commit_count: 11
+    ported: none
+    summary: >-
+      Upstream check for the Gate duplicate-login change that supersedes a registration whose session
+      the proxy is already kicking (a player kicked with "Internal server connection error" stayed
+      refused with "You are already connected to this server!" for 21 hours on one Connect edge
+      machine, because Gate's kick writes the farewell packet before closing and the close is what
+      unregisters the player, and that write never returned). PaperMC/Velocity@dev/3.0.0 still
+      resolves to 843a47e2 - the same head and the same 11 commits as the review entries above - so
+      there was no new upstream work to assess. The comparison this change needed, read at 843a47e2:
+      VelocityServer.registerConnection with onlineModeKickExistingPlayers=false uses putIfAbsent and
+      refuses a colliding name or uuid with no notion of a session being disconnected, so upstream
+      would refuse this reconnect too. Upstream is not immune to a kick whose write does not finish:
+      MinecraftConnection.closeWith does writeAndFlush(msg).addListener(CLOSE), so the channel
+      closes, and channelInactive unregisters the player, only after that write completes or
+      something else closes the channel (not verified here which upstream timeout does that). What
+      differs is that ConnectedPlayer.disconnect only schedules disconnect0 on the connection's event
+      loop, so the caller, which in Gate is the new login's goroutine, is never blocked behind the
+      write. With onlineModeKickExistingPlayers=true upstream calls
+      existing.disconnect(duplicate_login) (also asynchronous) and then overwrites connectionsByName
+      and connectionsByUuid without waiting for the old session to unregister; Gate's kick-existing
+      branch now matches that outcome for a session that is already being kicked by releasing the
+      slot instead of issuing a second synchronous Disconnect. The supersede rule itself is a
+      Gate-side addition for Gate's synchronous CloseWith, not a port of an upstream commit, so the
+      verified sync point is unchanged.
+  - date: 2026-11-30
+    kind: review
+    upstream_range: 189dc72805e269f273874385225d86bdf06b0724..031ddf8ac5600b9dd4850d7fd6631571d4aef937
+    upstream_commit_count: 24
+    ported: >-
+      Virtual-host query-property stripping (from 641892b279c97b6488dcba046655918ee2670d2d,
+      HandshakeSessionHandler.cleanVhost); nothing else.
+    summary: >-
+      Minecraft 26.4 check. Mojang's latest release is still 26.3 (protocol 777, already in Gate
+      since #1139); 26.4 is at 26.4-pre-2 (snapshot protocol 1073742174, the value BungeeCord ships
+      for it). The range is upstream's open 26.4 PR #1913 (branch minecraft-26.4) on top of the
+      dev/4.0.0 head; the PR assigns 778 in advance and is not merged. Its protocol changes (X25519
+      plus HKDF-SHA256 login key exchange with a per-direction AES key and IV, encryption deferred
+      behind ApplyOptions/OptionsApplied, compression switched on around LoginAcknowledged with a
+      LoginSuccess options byte, renumbered play packets and command argument types, varint
+      suggestion providers, JoinGame/Respawn field removals, Transfer properties, a 1024-character
+      handshake host, client mod_list replay) are not ported: Gate's full proxy fails closed on an
+      unknown protocol, and the release protocol number and layouts are not final before Mojang
+      ships 26.4. Ported now is the one version-independent piece: a 26.4 client can append query
+      properties to its handshake host ("host?_o=typed:port&_id=..."), for example after an SRV
+      lookup, and Lite pipes 26.4 clients through, so lite.ClearVirtualHost now strips from the '?'
+      on for routing, forced hosts and Bedrock virtual hosts, and modifyVirtualHost replaces only
+      the host so the properties reach the backend as sent. Also found: dev/3.0.0, which every
+      earlier entry compared, has been frozen at 843a47e2 since 2026-07-11; upstream development
+      moved to the default branch dev/4.0.0. The 80 commits in
+      843a47e2a38325309cd66133149fc9a984f76bb8..189dc72805e269f273874385225d86bdf06b0724 (dev/4.0.0
+      after the dev/3.0.0 freeze) have NOT been reviewed, apart from a check that none changes
+      cleanVhost or handshake host handling; they sit in this entry's history, so the next review must
+      start from 843a47e2, not from 031ddf8a (tracked in gate#1400; full 26.4 port in gate#1401). No upstream commit landed in Gate, so the verified sync
+      point is unchanged.
+
+  - date: 2026-12-08
+    kind: sync
+    upstream_commit: b825fe6e304751fb03d8fd67a7f22370779cb2a1
+    gate_commit: 9c0ba69572aa5afa9603809b345afe46767d7cd7
+    gate_pr: 1408
+    summary: >-
+      Ported PaperMC/Velocity PR #1913 (Minecraft 26.4, protocol 778) from the resolved
+      dev/4.0.0 head b825fe6e (merged 2026-12-07, 25 commits / 35 files). Wire-visible
+      behavior ported into Gate: the X25519 + HKDF-SHA256 login key exchange with
+      per-direction session keys and a base32hex hasJoined server id, encryption enabled
+      only after hasJoined via ApplyOptions/OptionsApplied, threshold-only SetCompression
+      with activation at LoginAcknowledged and the new LoginSuccess options byte (client and
+      backend connections), JoinGame/Respawn dropping partialHashedSeed and isDebug, Transfer
+      carrying Map<String,String> properties, the 1024-byte handshake host limit, the
+      clientbound play renumbering from the inserted AddEntityMotion at 0x02, the renumbered
+      brigadier argument-type registry (with the string split and minecraft:pattern), and the
+      once-per-session minecraft:mod_list replay. Deliberately not ported: the Java
+      SessionKeyExchange/KeyExchange class hierarchy (Gate implements the flow directly over
+      Go crypto/ecdh and crypto/hkdf), Adventure API churn, and the JUnit fixture scaffolding
+      (the same cases are covered as Go table tests). Two unregistered-passthrough decisions
+      match upstream: clientbound play AddEntityMotion and configuration Commands are never
+      decoded by Gate, so forwarding them as unknown packets is byte-exact. The verified sync
+      point above is left unchanged: advancing it needs the merge commit, which did not exist
+      when this entry was written.
+
+  - date: 2026-12-27
+    kind: review
+    upstream_range: b825fe6e304751fb03d8fd67a7f22370779cb2a1..e91d99da3b8f62f3e668799ea81037338589d08a
+    upstream_commit_count: 20
+    ported: >-
+      The Minecraft 26.4.1 protocol version entry (779, "26.4.1") from 97e42f5b; nothing else.
+    summary: >-
+      Minecraft 26.4.1 check against PaperMC/Velocity default branch dev/4.0.0, whose head
+      resolves to e91d99da (2026-12-24). The range holds the #1913 merge commit (the 26.4 port
+      reviewed on 2026-12-08) plus 19 later commits. Commit 5fd5a650 (#1935, 2026-12-13) first
+      added "26.4.1" as an alias on protocol 778, and follow-up 97e42f5b (2026-12-15) split it
+      out as MINECRAFT_26_4_1(779, "26.4.1") after 26.4.1-rc-3 bumped the protocol number, with
+      no packet id or codec change. The 26.4.1 client jar registers the same protocol classes in
+      the same order as 26.4 (no packet id moved), and Gate's protocol >= Minecraft_26_4
+      branches already cover 779, so only the version table entry and the derived test
+      expectations change. The remaining commits in the range (release plumbing, netty 4.2.22,
+      the pearl and crumple dependency swaps, #1891 late client settings, #1926 locale matcher,
+      #1942 kick reason, #1944 play flushes, #1941 native encryption, #1947 JLine and the
+      AGENTS/CONTRIBUTING docs) are not ported here. The verified sync point is unchanged.
+
 ```
 
 ## The log
@@ -260,8 +383,10 @@ Gate commit should demonstrably implement the upstream commit's behavior, ideall
 
 ### Reviewing an upstream range
 
-`PaperMC/Velocity@dev/3.0.0` is the upstream reference. Compare its resolved head with the last
-reviewed head in the log to identify new work.
+PaperMC/Velocity's default branch is the upstream reference: `dev/4.0.0` since July 2026. `dev/3.0.0`
+is frozen at 843a47e2, so the log entries that compare against it saw no upstream work after that
+commit. Compare the default branch's resolved head with the last reviewed head in the log to identify
+new work.
 
 For new Minecraft Java versions and Velocity-derived Gate changes, follow
 `.agents/skills/velocity-sync/SKILL.md` and record the resolved comparison head, not only a moving

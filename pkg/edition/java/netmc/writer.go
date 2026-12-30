@@ -2,13 +2,29 @@ package netmc
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
+	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	"go.minekube.com/gate/pkg/edition/java/proto/codec"
 	"go.minekube.com/gate/pkg/gate/proto"
 )
+
+// ErrWriteBufferFull is returned when a connection has staged more than
+// maxPendingBytes in its write buffer without any of it reaching the socket.
+var ErrWriteBufferFull = errors.New("write buffer full: peer is not draining")
+
+// maxPendingBytes bounds the bytes a connection may stage in memory while its
+// socket is not draining. Coalesced writes deliberately do not block the
+// caller on socket I/O (a transform toggle must stay reachable while a write
+// is stalled), so without a bound a backpressured peer makes the staged buffer
+// grow for as long as the backend keeps sending. 16 MiB covers large chunk
+// bursts while keeping one stalled session from exhausting a proxy machine.
+const maxPendingBytes = 16 << 20
 
 // Writer is a packet writer.
 type Writer interface {
@@ -27,15 +43,18 @@ type Writer interface {
 
 // NewWriter returns a new packet writer.
 func NewWriter(conn net.Conn, direction proto.Direction, writeTimeout time.Duration, compressionLevel int, log logr.Logger) Writer {
-	writeBuf := bufio.NewWriter(conn)
-	return &writer{
+	w := &writer{
 		log:              log.WithName("writer"),
 		writeTimeout:     writeTimeout,
 		compressionLevel: compressionLevel,
 		c:                conn,
-		writeBuf:         writeBuf,
-		Encoder:          codec.NewEncoder(writeBuf, direction, log.V(2)),
 	}
+	// Encoded frames are staged in memory under w.mu and only written to the
+	// socket by drainLocked while w.flushMu is held. Transform toggles and
+	// packet encoding therefore never wait for a blocked socket write.
+	w.writeBuf = bufio.NewWriter(&w.pending)
+	w.Encoder = codec.NewEncoder(w.writeBuf, direction, log.V(2))
+	return w
 }
 
 type writer struct {
@@ -43,30 +62,144 @@ type writer struct {
 	writeTimeout     time.Duration
 	compressionLevel int
 	c                net.Conn // underlying connection
-	writeBuf         *bufio.Writer
+	// mu guards the encoder, writeBuf, pending and compressionLevel. It is
+	// never held across socket I/O.
+	mu       sync.Mutex
+	writeBuf *bufio.Writer // sinks into pending, never directly to c
+	pending  bytes.Buffer
+	// flushMu serializes socket writes, deadline arming and the sticky write
+	// error. It is independent of mu so an encryption/compression toggle can
+	// install a new stream transform while an earlier Flush is stalled in
+	// c.Write; bytes staged by the toggle are drained in order by the active
+	// flusher or the next Flush.
+	flushMu  sync.Mutex
+	writeErr error
 	*codec.Encoder
 }
 
-func (w *writer) Flush() (err error) {
-	// Handle err in case the connection is
-	// already closed and can't write to.
-	if err = w.c.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil {
-		return err
+// armWriteDeadline starts the write budget for the next socket write. A
+// non-positive write timeout disables it: arming a deadline of "now" would fail
+// every write instead of lifting the limit.
+func (w *writer) armWriteDeadline() error {
+	if w.writeTimeout <= 0 {
+		return nil
 	}
-	// Must flush in sync with encoder, or we may get an
-	// io.ErrShortWrite when flushing while encoder is already writing.
-	return w.Encoder.Sync(w.writeBuf.Flush)
+	return w.c.SetWriteDeadline(time.Now().Add(w.writeTimeout))
+}
+
+func (w *writer) Flush() (err error) {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	return w.drainLocked()
+}
+
+// drainLocked writes all staged frames to the socket while holding flushMu.
+// It loops until pending is empty, so plaintext staged by an encryption toggle
+// while an earlier chunk was blocked is written after that chunk and before any
+// ciphertext encoded later.
+// Caller must hold w.flushMu.
+func (w *writer) drainLocked() error {
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+	for {
+		w.mu.Lock()
+		if err := w.writeBuf.Flush(); err != nil {
+			w.mu.Unlock()
+			w.writeErr = err
+			return err
+		}
+		if w.pending.Len() == 0 {
+			w.mu.Unlock()
+			return nil
+		}
+		data := append([]byte(nil), w.pending.Bytes()...)
+		w.pending.Reset()
+		w.mu.Unlock()
+
+		if err := w.armWriteDeadline(); err != nil {
+			w.writeErr = err
+			return err
+		}
+		if err := writeFull(w.c, data); err != nil {
+			w.writeErr = err
+			return err
+		}
+	}
+}
+
+func writeFull(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// checkPendingLocked rejects writes that would stage more than maxPendingBytes.
+// Caller must hold w.mu.
+func (w *writer) checkPendingLocked() error {
+	if w.pending.Len()+w.writeBuf.Buffered() > maxPendingBytes {
+		return ErrWriteBufferFull
+	}
+	return nil
+}
+
+func (w *writer) Write(payload []byte) (n int, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err = w.Encoder.Write(payload)
+	if err != nil {
+		return n, err
+	}
+	return n, w.checkPendingLocked()
+}
+
+func (w *writer) WritePacket(packet proto.Packet) (n int, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err = w.Encoder.WritePacket(packet)
+	if err != nil {
+		return n, err
+	}
+	return n, w.checkPendingLocked()
 }
 
 func (w *writer) SetCompressionThreshold(threshold int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.Encoder.SetCompression(threshold, w.compressionLevel)
 }
 
+// EnableDirectionalEncryption enables encryption with an explicit key and IV
+// (26.4+ sessions).
+func (w *writer) EnableDirectionalEncryption(key, iv []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Encoder.SwapWriter(func() (io.Writer, error) {
+		// Flush pending plaintext into the in-memory staging buffer before the
+		// cipher is installed. No socket I/O happens here: the staged
+		// plaintext precedes every future ciphertext frame in pending.
+		if err := w.writeBuf.Flush(); err != nil {
+			return nil, err
+		}
+		return codec.NewEncryptWriterIV(w.writeBuf, key, iv)
+	})
+}
+
 func (w *writer) EnableEncryption(secret []byte) error {
-	encryptWriter, err := codec.NewEncryptWriter(w.writeBuf, secret)
-	if err != nil {
-		return err
-	}
-	w.Encoder.SetWriter(encryptWriter)
-	return nil
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Encoder.SwapWriter(func() (io.Writer, error) {
+		if err := w.writeBuf.Flush(); err != nil {
+			return nil, err
+		}
+		return codec.NewEncryptWriter(w.writeBuf, secret)
+	})
 }

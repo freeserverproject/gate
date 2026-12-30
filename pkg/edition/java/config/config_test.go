@@ -509,7 +509,7 @@ bedrock:
 	}
 }
 
-func TestBedrockConfig_TopLevelBoolEnablesManagedGeyserlite(t *testing.T) {
+func TestBedrockConfig_TopLevelBoolEnablesManagedAuto(t *testing.T) {
 	yamlConfig := `
 bedrock: true
 `
@@ -538,8 +538,8 @@ bedrock: true
 	if !managedConfig.Enabled {
 		t.Fatal("Expected resolved managed config to be enabled")
 	}
-	if managedConfig.Engine != bconfig.ManagedEngineGeyserlite {
-		t.Fatalf("Expected bedrock: true to default to geyserlite engine, got %q", managedConfig.Engine)
+	if managedConfig.Engine != bconfig.ManagedEngineAuto {
+		t.Fatalf("Expected bedrock: true to default to the engine auto, got %q", managedConfig.Engine)
 	}
 }
 
@@ -788,4 +788,52 @@ func errsContaining(errs []error, substr string) []error {
 		}
 	}
 	return found
+}
+
+func TestStatusVersionNameParses(t *testing.T) {
+	var cfg Config
+	require.NoError(t, yaml.Unmarshal([]byte(`
+status:
+  versionName: Minekube Network
+`), &cfg))
+
+	require.Equal(t, "Minekube Network", cfg.Status.VersionName)
+}
+
+func TestStatusVersionNameDefaultsToEmpty(t *testing.T) {
+	require.Empty(t, DefaultConfig.Status.VersionName)
+}
+
+func TestViaConfigDynamicBackendBoundsValidate(t *testing.T) {
+	valid := Via{Enabled: true, MaxDynamicBackends: 2, DynamicBackendMemoryMB: 128}
+	t.Run("accepts a cap and a memory bound", func(t *testing.T) {
+		cfg := DefaultConfig
+		cfg.Servers = map[string]string{"lobby": "127.0.0.1:25566"}
+		cfg.Try = []string{"lobby"}
+		cfg.Via = valid
+		_, errs := cfg.Validate()
+		require.Empty(t, errs)
+	})
+	t.Run("accepts zero as unlimited/runtime default", func(t *testing.T) {
+		cfg := DefaultConfig
+		cfg.Servers = map[string]string{"lobby": "127.0.0.1:25566"}
+		cfg.Try = []string{"lobby"}
+		cfg.Via = Via{Enabled: true}
+		_, errs := cfg.Validate()
+		require.Empty(t, errs)
+	})
+	for name, via := range map[string]Via{
+		"negative maxDynamicBackends":     {Enabled: true, MaxDynamicBackends: -1},
+		"negative dynamicBackendMemoryMB": {Enabled: true, DynamicBackendMemoryMB: -8},
+		"dynamicBackendMemoryMB below 16": {Enabled: true, DynamicBackendMemoryMB: 8},
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			cfg := DefaultConfig
+			cfg.Servers = map[string]string{"lobby": "127.0.0.1:25566"}
+			cfg.Try = []string{"lobby"}
+			cfg.Via = via
+			_, errs := cfg.Validate()
+			require.NotEmpty(t, errs)
+		})
+	}
 }

@@ -426,6 +426,16 @@ func (r *viaManagedRunner) AddBackend(ctx context.Context, info ServerInfo) (boo
 		if errors.Is(err, vialite.ErrDynamicBackendsUnsupported) {
 			return false, nil
 		}
+		if errors.Is(err, vialite.ErrDynamicBackendsExhausted) {
+			// Every dynamic backend is its own native runtime process in
+			// subprocess mode, so this refusal is the memory bound doing its
+			// job: say so with the limit instead of only surfacing the
+			// runtime module's error.
+			viaLogger().Warn("vialite: dynamic translation capacity exhausted; refusing this backend registration",
+				"backend", info.Name(),
+				"maxDynamicBackends", r.DynamicBackendLimit(),
+				"cause", err.Error())
+		}
 		return false, err
 	}
 
@@ -447,8 +457,36 @@ func (r *viaManagedRunner) AddBackend(ctx context.Context, info ServerInfo) (boo
 		r.dynamicBackends[name].bridge = cleanupBridge
 	}
 	added = true
+	active := len(r.dynamicBackends)
 	r.mu.Unlock()
+	// Log-derived count for operators without a metrics pipeline: the number of
+	// live dynamic translation runtimes (one process each in subprocess mode).
+	viaLogger().Info("vialite: dynamic backend registered",
+		"backend", info.Name(),
+		"dynamicBackends", active,
+		"maxDynamicBackends", r.DynamicBackendLimit())
 	return true, nil
+}
+
+// DynamicBackendCount is the number of dynamic (API-registered) backends the
+// managed runtime currently holds. In subprocess mode each one is its own
+// native runtime process.
+func (r *viaManagedRunner) DynamicBackendCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.dynamicBackends)
+}
+
+// DynamicBackendLimit is the configured cap on concurrent dynamic backends
+// (0 = unlimited).
+func (r *viaManagedRunner) DynamicBackendLimit() int {
+	if r == nil || r.cfg == nil {
+		return 0
+	}
+	return r.cfg.Via.MaxDynamicBackends
 }
 
 func (r *viaManagedRunner) shouldSkipDynamicBackend(info ServerInfo) bool {
@@ -574,7 +612,7 @@ func (d *viaBridgeDial) Failure() error {
 }
 
 // bridgeDialTimeout is the budget for the bridge's dial of a dynamic backend,
-// in the units `connectionTimeout` is documented in.
+// derived from the same `connectionTimeout` the join uses.
 //
 // The bridge cannot inherit that budget from the join: a bridge request context
 // is deliberately detached from the join (context.WithoutCancel in Prepare, so a
@@ -583,27 +621,46 @@ func (d *viaBridgeDial) Failure() error {
 // dynamic backend that never answers keeps the bridge - and therefore the join -
 // waiting with nothing naming the backend, the bridge address or the stage.
 // Zero (unset or explicitly disabled) keeps the historical unbounded behaviour.
+//
+// It is deliberately shorter than the join budget: the join starts its own
+// deadline of the same value before this dial begins, so an equal budget lets
+// the join win the race and end on its generic "context deadline exceeded while
+// logging into backend server" - throwing away the named cause (backend, bridge
+// address, stage) this budget exists to produce.
 func (r *viaManagedRunner) bridgeDialTimeout() time.Duration {
 	if r == nil || r.cfg == nil {
 		return 0
 	}
-	if d := time.Duration(r.cfg.ConnectionTimeout); d > 0 {
+	d := time.Duration(r.cfg.ConnectionTimeout)
+	if d <= 0 {
+		return 0
+	}
+	margin := d / 10
+	if margin > 2*time.Second {
+		margin = 2 * time.Second
+	}
+	if margin < 100*time.Millisecond {
+		margin = d / 2 // a budget this small is split evenly
+	}
+	if d <= margin {
 		return d
 	}
-	return 0
+	return d - margin
 }
 
 func (r *viaManagedRunner) options() (vialite.Options, error) {
 	opts := vialite.Options{
-		Mode:                 viaMode(r.cfg.Via.Mode, runtime.GOOS, r.cfg.Via.LibraryPath),
-		Bind:                 r.cfg.Via.Bind,
-		LibraryPath:          r.cfg.Via.LibraryPath,
-		BinaryPath:           r.cfg.Via.BinaryPath,
-		Version:              r.cfg.Via.Version,
-		Mirror:               r.cfg.Via.Mirror,
-		Offline:              r.cfg.Via.Offline,
-		Logger:               r.logger(),
-		AllowDynamicBackends: true,
+		Mode:                   viaMode(r.cfg.Via.Mode, runtime.GOOS, r.cfg.Via.LibraryPath),
+		Bind:                   r.cfg.Via.Bind,
+		LibraryPath:            r.cfg.Via.LibraryPath,
+		BinaryPath:             r.cfg.Via.BinaryPath,
+		Version:                r.cfg.Via.Version,
+		Mirror:                 r.cfg.Via.Mirror,
+		Offline:                r.cfg.Via.Offline,
+		Logger:                 r.logger(),
+		AllowDynamicBackends:   true,
+		MaxDynamicBackends:     r.cfg.Via.MaxDynamicBackends,
+		DynamicBackendMemoryMB: r.cfg.Via.DynamicBackendMemoryMB,
 		// One allocator for every dynamically allocated loopback listener in
 		// this process: the runtime reserves each dynamic backend's address here
 		// instead of allocating from a second range, so Gate's per-join bridges

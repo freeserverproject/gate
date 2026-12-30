@@ -2,6 +2,7 @@ package config
 
 import (
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -289,6 +290,125 @@ managed:
 	if managed.ConfigOverrides == nil {
 		t.Fatal("ConfigOverrides = nil")
 	}
+}
+
+func TestManagedGeyseriteConfig(t *testing.T) {
+	// The engine is the only setting that has to change to go there and back.
+	const settings = `
+managed:
+  enabled: true
+  engine: ENGINE
+  geyserlite:
+    binaryPath: /opt/geyserlite/geyserlite
+    extraArgs: ["-Xmx512m"]
+  geyserite:
+    binaryPath: /opt/geyserite/geyserite
+    memoryLimit: 256m
+    extraArgs: ["-DgeyserSignalingAddress=0.0.0.0"]
+  configOverrides:
+    bedrock:
+      port: 19133
+`
+	load := func(engine string) ManagedGeyser {
+		t.Helper()
+		var bedrock BedrockConfig
+		if err := yaml.Unmarshal([]byte(strings.Replace(settings, "ENGINE", engine, 1)), &bedrock); err != nil {
+			t.Fatalf("yaml.Unmarshal() error = %v", err)
+		}
+		cfg := bedrock.ToConfig()
+		if warns, errs := cfg.Validate(); len(errs) != 0 {
+			t.Fatalf("Validate() errors = %v, warnings = %v", errs, warns)
+		}
+		// Gate resolves the settings again from the result of the first time.
+		return cfg.GetManaged()
+	}
+
+	managed := load("Geyserite")
+	want := &Geyserite{
+		BinaryPath:  "/opt/geyserite/geyserite",
+		DataDir:     ".geyserite",
+		MemoryLimit: "256m",
+		ExtraArgs:   []string{"-DgeyserSignalingAddress=0.0.0.0"},
+	}
+	if managed.Engine != ManagedEngineGeyserite || !reflect.DeepEqual(managed.Geyserite, want) {
+		t.Fatalf("engine %q with %+v, want %+v", managed.Engine, managed.Geyserite, want)
+	}
+	if managed.BinaryPath != "" || managed.ExtraArgs != nil {
+		t.Fatalf("Geyserite would get the settings of geyserlite: %q %q", managed.BinaryPath, managed.ExtraArgs)
+	}
+
+	managed = load("geyserlite")
+	if managed.Engine != ManagedEngineGeyserlite || managed.BinaryPath != "/opt/geyserlite/geyserlite" || managed.Geyserite != nil {
+		t.Fatalf("the settings of geyserlite changed: %+v", managed)
+	}
+}
+
+func TestManagedGeyseriteDefaults(t *testing.T) {
+	cfg := Config{Managed: &ManagedGeyser{Enabled: true, Engine: ManagedEngineGeyserite}}
+	got := cfg.GetManaged().Geyserite
+	if got == nil || !reflect.DeepEqual(*got, DefaultGeyserite) {
+		t.Fatalf("Geyserite = %+v, want %+v", got, DefaultGeyserite)
+	}
+	got.ExtraArgs = []string{"changed"}
+	if DefaultGeyserite.ExtraArgs != nil {
+		t.Fatal("the defaults can be changed through a config")
+	}
+}
+
+func TestManagedEngineIsAutoUnlessTheConfigIsMadeForGeyserlite(t *testing.T) {
+	for config, want := range map[string]ManagedEngine{
+		"managed: true":                                                   ManagedEngineAuto,
+		"managed: {enabled: true}":                                        ManagedEngineAuto,
+		"managed: {engine: Auto}":                                         ManagedEngineAuto,
+		"managed: {geyserlite: {}}":                                       ManagedEngineAuto,
+		"managed: {javaPath: java25}":                                     ManagedEngineAuto,
+		"managed: {geyserite: {dataDir: data, version: 0.2.0}}":           ManagedEngineAuto,
+		"managed: {engine: auto, geyserlite: {extraArgs: [-Xmx1g]}}":      ManagedEngineAuto,
+		"managed: {engine: geyserlite}":                                   ManagedEngineGeyserlite,
+		"managed: {mode: embedded}":                                       ManagedEngineGeyserlite,
+		"managed: {version: v0.7.6}":                                      ManagedEngineGeyserlite,
+		"managed: {geyserlite: {binaryPath: /opt/geyserlite/geyserlite}}": ManagedEngineGeyserlite,
+		"managed: {geyserlite: {offline: true}}":                          ManagedEngineGeyserlite,
+		"managed: {engine: auto, geyserlite: {offline: true}}":            ManagedEngineAuto,
+	} {
+		var bedrock BedrockConfig
+		if err := yaml.Unmarshal([]byte("enabled: true\n"+config), &bedrock); err != nil {
+			t.Fatalf("%s: %v", config, err)
+		}
+		cfg := bedrock.ToConfig()
+		managed := cfg.GetManaged()
+		if managed.Engine != want {
+			t.Errorf("%s: the engine is %q, want %q", config, managed.Engine, want)
+		}
+		if managed.Engine == ManagedEngineAuto && managed.Geyserite == nil && !bedrock.Managed.IsBool() {
+			t.Errorf("%s: Geyserite has no settings", config)
+		}
+	}
+	if DefaultManaged.Engine != ManagedEngineAuto {
+		t.Fatalf("the default engine is %q", DefaultManaged.Engine)
+	}
+}
+
+func TestValidateWarnsAboutSettingsGeyseriteDoesNotUse(t *testing.T) {
+	cfg := Config{
+		GeyserListenAddr: "localhost:25567",
+		FloodgateKeyPath: "floodgate.pem",
+		Managed: &ManagedGeyser{
+			Enabled:    true,
+			Engine:     ManagedEngineGeyserite,
+			BinaryPath: "/opt/geyserlite/geyserlite",
+		},
+	}
+	warns, errs := cfg.Validate()
+	if len(errs) != 0 {
+		t.Fatalf("Validate() errors = %v", errs)
+	}
+	for _, warn := range warns {
+		if strings.Contains(warn.Error(), "managed.geyserite") {
+			return
+		}
+	}
+	t.Fatalf("Validate() warnings = %v, none says where the settings belong", warns)
 }
 
 func TestBedrockConfig_BackendFloodgate(t *testing.T) {
@@ -675,5 +795,75 @@ func TestDefaultConfiguration_NetworkBinding(t *testing.T) {
 	// Verify default follows best practice (localhost for same-machine)
 	if DefaultConfig.GeyserListenAddr == "0.0.0.0:25567" {
 		t.Error("Default configuration should use localhost for same-machine setups (use 0.0.0.0 when needed for Docker/remote)")
+	}
+}
+
+func TestBedrockConfig_BackendFloodgateUnlinkedIdentity(t *testing.T) {
+	yamlConfig := `
+enabled: true
+floodgateKeyPath: floodgate.pem
+backendFloodgate:
+  enabled: true
+  allowedServers:
+    - lobby
+  unlinkedIdentity: floodgate
+`
+
+	var cfg BedrockConfig
+	if err := yaml.Unmarshal([]byte(yamlConfig), &cfg); err != nil {
+		t.Fatalf("yaml.Unmarshal() error = %v", err)
+	}
+	if got := cfg.BackendFloodgate.UnlinkedIdentity; got != UnlinkedIdentityFloodgate {
+		t.Fatalf("BackendFloodgate.UnlinkedIdentity = %q, want %q", got, UnlinkedIdentityFloodgate)
+	}
+
+	resolved := cfg.ToConfig()
+	if got := resolved.BackendFloodgate.UnlinkedBackendIdentity(); got != UnlinkedIdentityFloodgate {
+		t.Fatalf("resolved UnlinkedBackendIdentity() = %q, want %q", got, UnlinkedIdentityFloodgate)
+	}
+}
+
+func TestBackendFloodgateUnlinkedIdentityDefaultsToGate(t *testing.T) {
+	var cfg BedrockConfig
+	if err := yaml.Unmarshal([]byte("enabled: true\n"), &cfg); err != nil {
+		t.Fatalf("yaml.Unmarshal() error = %v", err)
+	}
+	if got := cfg.BackendFloodgate.UnlinkedIdentity; got != "" {
+		t.Fatalf("BackendFloodgate.UnlinkedIdentity = %q, want empty (unset)", got)
+	}
+	if got := cfg.BackendFloodgate.UnlinkedBackendIdentity(); got != UnlinkedIdentityGate {
+		t.Fatalf("UnlinkedBackendIdentity() = %q, want %q", got, UnlinkedIdentityGate)
+	}
+	if got := (BackendFloodgate{UnlinkedIdentity: UnlinkedIdentityFloodgate}).UnlinkedBackendIdentity(); got != UnlinkedIdentityFloodgate {
+		t.Fatalf("explicit UnlinkedBackendIdentity() = %q, want %q", got, UnlinkedIdentityFloodgate)
+	}
+}
+
+func TestBackendFloodgateUnlinkedIdentityValidation(t *testing.T) {
+	valid := []string{"", UnlinkedIdentityGate, UnlinkedIdentityFloodgate}
+	for _, value := range valid {
+		cfg := Config{
+			GeyserListenAddr: "localhost:25567",
+			UsernameFormat:   "_%s",
+			BackendFloodgate: BackendFloodgate{
+				Enabled:          true,
+				AllowedServers:   []string{"lobby"},
+				UnlinkedIdentity: value,
+			},
+		}
+		if _, errs := cfg.Validate(); len(errs) != 0 {
+			t.Fatalf("unlinkedIdentity %q: unexpected errors %v", value, errs)
+		}
+	}
+
+	// An explicit value is checked even when the feature is disabled, so a typo
+	// cannot hide until the operator turns backendFloodgate on.
+	cfg := Config{
+		GeyserListenAddr: "localhost:25567",
+		UsernameFormat:   "_%s",
+		BackendFloodgate: BackendFloodgate{UnlinkedIdentity: "floodgat"},
+	}
+	if _, errs := cfg.Validate(); len(errs) == 0 {
+		t.Fatal("expected a validation error for an unknown unlinkedIdentity value")
 	}
 }

@@ -2,21 +2,25 @@ package geyser
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/pires/go-proxyproto"
 	"github.com/robinbraemer/event"
 	"go.minekube.com/common/minecraft/component"
 	"go.minekube.com/gate/pkg/edition/bedrock/config"
 	"go.minekube.com/gate/pkg/edition/bedrock/geyser/floodgate"
 	"go.minekube.com/gate/pkg/edition/bedrock/geyser/managed"
+	javaconfig "go.minekube.com/gate/pkg/edition/java/config"
 	"go.minekube.com/gate/pkg/edition/java/lite"
 	"go.minekube.com/gate/pkg/edition/java/profile"
 	"go.minekube.com/gate/pkg/edition/java/proxy"
@@ -64,16 +68,109 @@ func (r *javaManagedRunner) Done() <-chan struct{} { return r.runner.Done() }
 
 func (r *javaManagedRunner) Err() error { return r.runner.Err() }
 
+// geyseriteManagedRunner adds the check of the Bedrock ports, which it shares with
+// the geyserlite engine.
+type geyseriteManagedRunner struct {
+	*managed.GeyseriteRunner
+	cfg *config.Config
+}
+
+func newGeyseriteManagedRunner(cfg *config.Config) *geyseriteManagedRunner {
+	return &geyseriteManagedRunner{GeyseriteRunner: managed.NewGeyserite(cfg), cfg: cfg}
+}
+
+func (r *geyseriteManagedRunner) Start(ctx context.Context) error {
+	if err := checkManagedBedrockPorts(r.cfg.GetManaged().ConfigOverrides); err != nil {
+		return err
+	}
+	// The end of ctx ends a start, but not Geyserite once it runs. It has to pass
+	// on the farewell of Stop first, and Stop also ends it.
+	running, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	release := context.AfterFunc(ctx, cancel)
+	if err := r.GeyseriteRunner.Start(running); err != nil {
+		cancel()
+		return err
+	}
+	release()
+	return nil
+}
+
+// autoManagedRunner runs the engine that is the best one when it starts.
+type autoManagedRunner struct {
+	cfg    *config.Config
+	choose func(context.Context) (*config.Config, error)
+	mu     sync.Mutex
+	chosen managedRunner
+}
+
+func newAutoManagedRunner(cfg *config.Config) *autoManagedRunner {
+	return &autoManagedRunner{cfg: cfg, choose: func(ctx context.Context) (*config.Config, error) {
+		return managed.Choose(ctx, cfg, geyserliteAvailable)
+	}}
+}
+
+func (r *autoManagedRunner) EnsureKey(ctx context.Context) error {
+	return managed.New(r.cfg).EnsureKey(ctx)
+}
+
+func (r *autoManagedRunner) Start(ctx context.Context) error {
+	if err := checkManagedBedrockPorts(r.cfg.GetManaged().ConfigOverrides); err != nil {
+		return err
+	}
+	cfg, err := r.choose(ctx)
+	if err != nil {
+		return err
+	}
+	runner, err := newManagedRunner(cfg)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.chosen = runner
+	r.mu.Unlock()
+	return runner.Start(ctx)
+}
+
+func (r *autoManagedRunner) runner() managedRunner {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.chosen
+}
+
+func (r *autoManagedRunner) Stop() {
+	if runner := r.runner(); runner != nil {
+		runner.Stop()
+	}
+}
+
+func (r *autoManagedRunner) Done() <-chan struct{} {
+	if runner := r.runner(); runner != nil {
+		return runner.Done()
+	}
+	return nil
+}
+
+func (r *autoManagedRunner) Err() error {
+	if runner := r.runner(); runner != nil {
+		return runner.Err()
+	}
+	return nil
+}
+
 func newManagedRunner(cfg *config.Config) (managedRunner, error) {
 	managedConfig := cfg.GetManaged()
 	switch managedConfig.Engine {
-	case "", config.ManagedEngineGeyserlite:
+	case "", config.ManagedEngineAuto:
+		return newAutoManagedRunner(cfg), nil
+	case config.ManagedEngineGeyserlite:
 		return newLiteManagedRunner(cfg), nil
 	case config.ManagedEngineJava:
 		return newJavaManagedRunner(cfg), nil
+	case config.ManagedEngineGeyserite:
+		return newGeyseriteManagedRunner(cfg), nil
 	default:
-		return nil, fmt.Errorf("unknown managed geyser engine %q (want %q or %q)",
-			managedConfig.Engine, config.ManagedEngineGeyserlite, config.ManagedEngineJava)
+		return nil, fmt.Errorf("unknown managed geyser engine %q (want %q, %q, %q or %q)",
+			managedConfig.Engine, config.ManagedEngineAuto, config.ManagedEngineGeyserlite, config.ManagedEngineGeyserite, config.ManagedEngineJava)
 	}
 }
 
@@ -86,13 +183,17 @@ type Integration struct {
 	config         *config.Config
 	floodgate      *floodgate.Floodgate
 	profileManager *ProfileManager
-	connections    map[net.Addr]*GeyserConnection
+	connections    map[*GeyserConnection]struct{} // those that are open
 	mu             sync.RWMutex
 	unsubs         []func()
 	unregisterHook func()
-	manager        managedRunner
-	runtimeErr     chan error
-	runtimeErrOnce sync.Once
+	// unregisterMessageFilterHook clears the client plugin message filter that
+	// keeps Floodgate plugin messages away from a backend that cannot resolve
+	// the session (see AllowClientPluginMessage).
+	unregisterMessageFilterHook func()
+	manager                     managedRunner
+	runtimeErr                  chan error
+	runtimeErrOnce              sync.Once
 }
 
 // GeyserConnection represents a connection from Geyser.
@@ -128,7 +229,7 @@ func NewIntegration(ctx context.Context, p *proxy.Proxy, cfg *config.Config) (*I
 		proxy:          p,
 		config:         cfg,
 		profileManager: NewProfileManager(),
-		connections:    make(map[net.Addr]*GeyserConnection),
+		connections:    make(map[*GeyserConnection]struct{}),
 		runtimeErr:     make(chan error, 1),
 	}
 
@@ -163,6 +264,10 @@ func NewIntegration(ctx context.Context, p *proxy.Proxy, cfg *config.Config) (*I
 	if cfg.BackendFloodgate.Enabled {
 		integration.unregisterHook = p.SetBackendHandshakeAddresser(integration)
 	}
+	// The filter is registered even when backendFloodgate is disabled: a backend
+	// that runs the Floodgate plugin kicks a session it cannot resolve, and
+	// without the promotion there is no session it can resolve.
+	integration.unregisterMessageFilterHook = p.SetClientPluginMessageFilter(integration)
 
 	return integration, nil
 }
@@ -257,11 +362,11 @@ func (i *Integration) Stop() {
 		}
 	}
 	i.unsubs = nil
+	i.disconnectPlayers()
 	// Close any tracked connections
 	i.mu.Lock()
-	for addr, c := range i.connections {
+	for c := range i.connections {
 		_ = c.Close()
-		delete(i.connections, addr)
 	}
 	i.mu.Unlock()
 	// Stop managed process if running
@@ -272,6 +377,42 @@ func (i *Integration) Stop() {
 		i.unregisterHook()
 		i.unregisterHook = nil
 	}
+	if i.unregisterMessageFilterHook != nil {
+		i.unregisterMessageFilterHook()
+		i.unregisterMessageFilterHook = nil
+	}
+}
+
+// farewellBudget is how long the Bedrock players may take together to be told why
+// they leave. The proxy's own writeTimeout can be off, and Stop must always end.
+const farewellBudget = 3 * time.Second
+
+// disconnectPlayers tells the Bedrock players why they leave. Their connections
+// are closed right after, so the proxy's own farewell would come too late.
+func (i *Integration) disconnectPlayers() {
+	if i.proxy == nil {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, player := range i.proxy.Players() {
+		if conn, ok := FromContext(player.Context()); ok && i.owns(conn) {
+			wg.Go(func() { player.Disconnect(i.proxy.Config().ShutdownReason.T()) })
+		}
+	}
+	told := make(chan struct{})
+	go func() { wg.Wait(); close(told) }()
+	select {
+	case <-told:
+	case <-time.After(farewellBudget):
+		i.log.Info("some bedrock players could not be told why they leave", "waited", farewellBudget.String())
+	}
+}
+
+func (i *Integration) owns(conn *GeyserConnection) bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	_, ok := i.connections[conn]
+	return ok
 }
 
 func (i *Integration) listen() (net.Listener, error) {
@@ -328,18 +469,34 @@ func FromContext(ctx context.Context) (*GeyserConnection, bool) {
 }
 
 func (i *Integration) handleConnection(conn net.Conn) {
-	// Wrap connection with proxy protocol support
+	// Parse an optional PROXY protocol header under the Java listener's
+	// trusted-upstream policy. See wrapAcceptedConn: a bare proxyproto.NewConn
+	// here requires the header, so any Geyser that did not send one lost every
+	// join to "proxy protocol signature not present".
 	geyserConn := &GeyserConnection{
-		Conn: proxyproto.NewConn(conn),
+		Conn: i.wrapAcceptedConn(conn),
 		closeCb: func() {
 			_ = conn.Close()
 		},
 	}
-	geyserConn.Context = withBedrockContext(i.ctx, geyserConn)
+	// The end of i.ctx would close the connection before anybody could tell the
+	// player why. Stop does both.
+	geyserConn.Context = withBedrockContext(context.WithoutCancel(i.ctx), geyserConn)
 
 	i.mu.Lock()
-	i.connections[geyserConn.RemoteAddr()] = geyserConn
+	if i.ctx.Err() != nil {
+		// Stop has closed the others already and would never see this one.
+		i.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	i.connections[geyserConn] = struct{}{}
 	i.mu.Unlock()
+	defer func() {
+		i.mu.Lock()
+		delete(i.connections, geyserConn)
+		i.mu.Unlock()
+	}()
 
 	// Handle the connection through Gate's Java proxy
 	i.proxy.HandleLoopbackConn(geyserConn.Context, geyserConn)
@@ -393,6 +550,11 @@ func (i *Integration) onGameProfile(e *proxy.GameProfileRequestEvent) {
 		geyserConn.Close()
 		return
 	}
+	// Opt-in: hand an unlinked player the identity Floodgate derives itself,
+	// so a backend Floodgate can resolve the session (see
+	// config.BackendFloodgate.UnlinkedIdentity). Linked players are unaffected;
+	// their identity is applied below and overrides this.
+	uid = i.unlinkedBackendIdentity(bedrockData, uid)
 
 	// Format username to avoid conflicts with Java players
 	formattedName := bedrockData.Username
@@ -421,16 +583,14 @@ func (i *Integration) onGameProfile(e *proxy.GameProfileRequestEvent) {
 	// boundary, and linked identity from signed authoritative provenance (the
 	// verified Bedrock principal on the Connect proposal path) is applied
 	// separately and is untouched.
-	if i.config.BackendFloodgate.Enabled {
-		if link := floodgate.ParseLinkedPlayer(bedrockData.LinkedPlayer); link != nil &&
-			link.BedrockUUID == bedrockData.FloodgateJavaUuid() {
-			uid = link.JavaUUID
-			formattedName = javaCompatibleUsername(link.JavaUsername, i.config.PreserveDotPrefix)
-		} else if linked, err := i.profileManager.GetLinkedAccount(bedrockData.Xuid); err == nil &&
-			linked != nil && linked.JavaID != uuid.Nil {
-			uid = linked.JavaID
-			formattedName = javaCompatibleUsername(linked.JavaName, i.config.PreserveDotPrefix)
-		}
+	//
+	// Every arm is otherwise indistinguishable in the logs (all of them end in
+	// the XUID-derived identity), so the decision is reported once per join.
+	backendLink := i.decideBackendFloodgate(bedrockData)
+	i.logBackendFloodgateDecision(backendLink)
+	if backendLink.applied() {
+		uid = backendLink.uid
+		formattedName = javaCompatibleUsername(backendLink.username, i.config.PreserveDotPrefix)
 	}
 
 	// Create base game profile
@@ -450,6 +610,126 @@ func (i *Integration) onGameProfile(e *proxy.GameProfileRequestEvent) {
 	}
 
 	e.SetGameProfile(gameProfile)
+}
+
+// unlinkedBackendIdentity returns the profile UUID Gate should forward for an
+// unlinked Bedrock player.
+//
+// The default keeps Gate's XUID-derived UUIDv5 (the identity Connect derives
+// for the same XUID). With bedrock.backendFloodgate.unlinkedIdentity set to
+// "floodgate", Gate forwards Floodgate's own new UUID(0, xuid) instead - the key
+// a backend Floodgate registers an unlinked session under, so
+// FloodgateApi#getPlayer(uuid) and every plugin built on it resolve the player.
+//
+// Two gates keep the opt-in inert where it cannot help:
+//   - backendFloodgate must be enabled, because only a backend Floodgate that
+//     Gate explicitly feeds can use the identity;
+//   - forwarding must be velocity, because otherwise the backend Floodgate
+//     assigns the UUID itself and changing Gate's own would only split
+//     UUID-keyed data for no gain.
+//
+// The choice is proxy-wide by construction: the profile is fixed at login,
+// before a target server is known, so it cannot be scoped by allowedServers.
+func (i *Integration) unlinkedBackendIdentity(d *floodgate.BedrockData, xuidDerived uuid.UUID) uuid.UUID {
+	if d == nil || i.config == nil || !i.config.BackendFloodgate.Enabled {
+		return xuidDerived
+	}
+	if i.config.BackendFloodgate.UnlinkedBackendIdentity() != config.UnlinkedIdentityFloodgate {
+		return xuidDerived
+	}
+	if i.proxy == nil || i.proxy.Config().Forwarding.Mode != javaconfig.VelocityForwardingMode {
+		return xuidDerived
+	}
+	i.log.V(1).Info("backend floodgate: unlinked identity", "identity", config.UnlinkedIdentityFloodgate)
+	return d.FloodgateJavaUuid()
+}
+
+// backendFloodgateDecision is the outcome of the opt-in linked-identity
+// decision for one Bedrock join. It is a bounded record on purpose: the three
+// fields that may be logged are enums (source, reason, cause), while the
+// resolved identity is only ever applied to the profile, never printed.
+type backendFloodgateDecision struct {
+	uid      uuid.UUID // resolved linked Java UUID, zero when none
+	username string    // resolved linked Java name, empty when none
+	source   string    // handshake|api, empty when no linked identity was applied
+	reason   string    // disabled|triplet_mismatch|not_linked
+	cause    string    // status_NNN|timeout|request_failed|response_failed
+}
+
+func (d backendFloodgateDecision) applied() bool { return d.source != "" }
+
+// decideBackendFloodgate resolves the linked Java identity for this Bedrock
+// connection. Trust order and fail-closed behavior are unchanged from the
+// inline block it replaces; it only makes every arm observable.
+func (i *Integration) decideBackendFloodgate(bedrockData *floodgate.BedrockData) backendFloodgateDecision {
+	if !i.config.BackendFloodgate.Enabled {
+		return backendFloodgateDecision{reason: "disabled"}
+	}
+
+	decision := backendFloodgateDecision{reason: "not_linked"}
+	if link := floodgate.ParseLinkedPlayer(bedrockData.LinkedPlayer); link != nil {
+		if link.BedrockUUID == bedrockData.FloodgateJavaUuid() {
+			return backendFloodgateDecision{
+				uid:      link.JavaUUID,
+				username: link.JavaUsername,
+				source:   "handshake",
+			}
+		}
+		// The triplet belongs to another Bedrock connection: never promote it
+		// here, and remember why so the join is not mistaken for "unlinked".
+		decision.reason = "triplet_mismatch"
+	}
+
+	linked, err := i.profileManager.GetLinkedAccount(bedrockData.Xuid)
+	switch {
+	case err != nil:
+		return backendFloodgateDecision{cause: sanitizeLinkFailure(err)}
+	case linked != nil && linked.JavaID != uuid.Nil:
+		return backendFloodgateDecision{
+			uid:      linked.JavaID,
+			username: linked.JavaName,
+			source:   "api",
+		}
+	default:
+		return decision
+	}
+}
+
+// logBackendFloodgateDecision emits exactly one bounded line per Bedrock join,
+// at V(1) because this path is hot. This is the whole point of the diagnostic:
+// "flag off", "XUID not linked" and "api.geysermc.org unreachable" all keep the
+// XUID-derived identity and were previously indistinguishable to an operator.
+func (i *Integration) logBackendFloodgateDecision(d backendFloodgateDecision) {
+	switch {
+	case d.applied():
+		i.log.V(1).Info("backend floodgate: linked identity applied", "source", d.source)
+	case d.cause != "":
+		i.log.V(1).Info("backend floodgate: link lookup failed", "cause", d.cause)
+	default:
+		i.log.V(1).Info("backend floodgate: no linked identity", "reason", d.reason)
+	}
+}
+
+// sanitizeLinkFailure reduces a GeyserMC link API error to a bounded category,
+// exactly like reload.sanitizeRejectionCode: allow-list first, neutral fallback
+// otherwise. The error itself is never logged - Go's url.Error embeds the
+// request URL, which contains the XUID, and the API's own message is not ours.
+func sanitizeLinkFailure(err error) string {
+	var status *apiStatusError
+	if errors.As(err, &status) && status.Code >= 100 && status.Code <= 599 {
+		return "status_" + strconv.Itoa(status.Code)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var (
+		syntaxErr *json.SyntaxError
+		typeErr   *json.UnmarshalTypeError
+	)
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "response_failed"
+	}
+	return "request_failed"
 }
 
 // javaCompatibleUsername makes a Bedrock gamertag safe for the Java profile

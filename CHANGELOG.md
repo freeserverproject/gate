@@ -1,5 +1,392 @@
 # Changelog
 
+## [0.87.2](https://github.com/minekube/gate/compare/v0.87.1...v0.87.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **java:** keep a server switch intact when the last server is not done ([#1480](https://github.com/minekube/gate/issues/1480)) ([9c03079](https://github.com/minekube/gate/commit/9c030796a5014675cd8b66eb099b029674fcc547))
+
+## [0.87.1](https://github.com/minekube/gate/compare/v0.87.0...v0.87.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **java:** end the configuration of every server only after the client finished ([#1473](https://github.com/minekube/gate/issues/1473)) ([bc97f51](https://github.com/minekube/gate/commit/bc97f517e22bf56def5508a78dd519dc1966224a))
+
+## [0.87.0](https://github.com/minekube/gate/compare/v0.86.1...v0.87.0) (2026-12-29)
+
+
+### Features
+
+* **bedrock:** choose the engine automatically, Geyserite unless GeyserLite is ahead ([#1471](https://github.com/minekube/gate/issues/1471)) ([c3ab78f](https://github.com/minekube/gate/commit/c3ab78f296b85f9c177f1d6f1b6dcc355cb20a51))
+
+## [0.86.1](https://github.com/minekube/gate/compare/v0.86.0...v0.86.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **java:** be ready for the JoinGame before the server is asked for it ([#1469](https://github.com/minekube/gate/issues/1469)) ([28b3da6](https://github.com/minekube/gate/commit/28b3da6b89e05c13e121d5ba8e689aef4fcc0f3e))
+
+## [0.86.0](https://github.com/minekube/gate/compare/v0.85.2...v0.86.0) (2026-12-29)
+
+
+### Features
+
+* **bedrock:** run Geyserite as a managed engine ([c216836](https://github.com/minekube/gate/commit/c2168367e57fe773b84f2906b2e7e0010d25429f))
+
+
+### Bug Fixes
+
+* **bedrock:** let players read why they leave when Gate stops ([be77fcb](https://github.com/minekube/gate/commit/be77fcbf9bf040c4e958dc77cace68503cbf04c3))
+* **bedrock:** make the stop of the Bedrock support safe ([997bccd](https://github.com/minekube/gate/commit/997bccd9ff02b16f31461a64549b87b662be2f71))
+* **java:** forward the answer to a backend's resource pack only once ([1878832](https://github.com/minekube/gate/commit/1878832add9252d6ab32fd8ad078c3d70308933b))
+* **java:** tell players why a switch of servers failed ([7d77187](https://github.com/minekube/gate/commit/7d77187066815858c7bcc281dc33dd2ab3081f87))
+
+## [0.85.2](https://github.com/minekube/gate/compare/v0.85.1...v0.85.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **java:** keep the client's reconfiguration answer from the next server ([#1466](https://github.com/minekube/gate/issues/1466)) ([b47927b](https://github.com/minekube/gate/commit/b47927b5d1a4778d481b067b84e321163a10d705))
+
+## [0.85.1](https://github.com/minekube/gate/compare/v0.85.0...v0.85.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **java/proxy:** forward the client's reconfiguration ack to the in-flight redirect target ([#1463](https://github.com/minekube/gate/issues/1463)) ([81350c2](https://github.com/minekube/gate/commit/81350c2eaf2f01a9964a2946b8cba7c9f7e29efe))
+
+## [0.85.0](https://github.com/minekube/gate/compare/v0.84.18...v0.85.0) (2026-12-27)
+
+
+### Features
+
+* **java:** support Minecraft 26.4.1 (protocol 779) ([#1459](https://github.com/minekube/gate/issues/1459)) ([fb15342](https://github.com/minekube/gate/commit/fb153421bbd0a93a429aa725fde699210728a843))
+
+### Contributors
+
+* Thanks to [@fabirednik](https://github.com/fabirednik), who diagnosed the 26.4.1 protocol bump and opened the first fix PR ([#1455](https://github.com/minekube/gate/pull/1455)).
+
+## [0.84.18](https://github.com/minekube/gate/compare/v0.84.17...v0.84.18) (2026-12-27)
+
+
+### Bug Fixes
+
+* **install:** probe gate --version in the Linux install script ([#1457](https://github.com/minekube/gate/issues/1457)) ([771cc3b](https://github.com/minekube/gate/commit/771cc3bf5f146f837c5db91e0087af50ecb0cbc9))
+
+## [0.84.17](https://github.com/minekube/gate/compare/v0.84.16...v0.84.17) (2026-12-20)
+
+
+### Bug Fixes
+
+* bound dynamic ViaLite translation runtimes (maxDynamicBackends + dynamicBackendMemoryMB) ([#1449](https://github.com/minekube/gate/issues/1449)) ([48e26f8](https://github.com/minekube/gate/commit/48e26f8ff64d0bb2d1498c2db335299c5155c711))
+
+## [0.84.16](https://github.com/minekube/gate/compare/v0.84.15...v0.84.16) (2026-12-20)
+
+
+### Bug Fixes
+
+* **netmc:** bound the staged write buffer for a stalled peer ([#1447](https://github.com/minekube/gate/issues/1447)) ([907ccbd](https://github.com/minekube/gate/commit/907ccbd9c67177f6a5b1fb57a20acdab407a916b))
+
+## [0.84.15](https://github.com/minekube/gate/compare/v0.84.14...v0.84.15) (2026-12-18)
+
+
+### Bug Fixes
+
+* **proxy:** forward a proxy-style switch JoinGame on a reused backend connection ([#1445](https://github.com/minekube/gate/issues/1445)) ([7f31dd9](https://github.com/minekube/gate/commit/7f31dd91d1b23dedb476c52326231638b800925c))
+* reset finishedUpdate in backendConfigSessionHandler.Activated; arm a one-shot switchJoinPending on the serverConnection when a proxy-style reconfiguration cycle for the already-connected server completes, and let exactly that next backend JoinGame through (consumed on use, cleared when a new StartUpdate cycle begins). True duplicates are still dropped. ([7f31dd9](https://github.com/minekube/gate/commit/7f31dd91d1b23dedb476c52326231638b800925c))
+
+## [0.84.14](https://github.com/minekube/gate/compare/v0.84.13...v0.84.14) (2026-12-15)
+
+
+### Bug Fixes
+
+* **proxy:** enforce backend switch ownership and idempotent handoff ([#1442](https://github.com/minekube/gate/issues/1442)) ([516b3b4](https://github.com/minekube/gate/commit/516b3b46f4356b1720660ba10b4e69ea109577f7))
+
+## [0.84.13](https://github.com/minekube/gate/compare/v0.84.12...v0.84.13) (2026-12-15)
+
+
+### Bug Fixes
+
+* **netmc:** prevent close re-entrancy deadlock and writes holding codec lock ([#1438](https://github.com/minekube/gate/issues/1438)) ([04edfd9](https://github.com/minekube/gate/commit/04edfd9f7037baf3c409db61e31eb90c56fcf4de))
+
+## [0.84.12](https://github.com/minekube/gate/compare/v0.84.11...v0.84.12) (2026-12-15)
+
+
+### Bug Fixes
+
+* **netmc:** close remaining codec boundary and teardown findings ([#1436](https://github.com/minekube/gate/issues/1436)) ([de941a4](https://github.com/minekube/gate/commit/de941a4907e961de1d1ae9a386c09cc5e9c00509))
+
+## [0.84.11](https://github.com/minekube/gate/compare/v0.84.10...v0.84.11) (2026-12-15)
+
+
+### Bug Fixes
+
+* **netmc:** order compression and encryption toggles against traffic ([#1434](https://github.com/minekube/gate/issues/1434)) ([3e8ff65](https://github.com/minekube/gate/commit/3e8ff65151ecb06abee9bd415ea21b365302b7d6))
+
+## [0.84.10](https://github.com/minekube/gate/compare/v0.84.9...v0.84.10) (2026-12-14)
+
+
+### Bug Fixes
+
+* **netmc:** resolve protocol, play queue and session handler races ([#1432](https://github.com/minekube/gate/issues/1432)) ([20c7ec2](https://github.com/minekube/gate/commit/20c7ec267bbfc9d36676db057658c70887560c4d))
+
+## [0.84.9](https://github.com/minekube/gate/compare/v0.84.8...v0.84.9) (2026-12-14)
+
+
+### Bug Fixes
+
+* **proxy:** guard backend login completion and response write failures ([#1430](https://github.com/minekube/gate/issues/1430)) ([e17d569](https://github.com/minekube/gate/commit/e17d5694ff85137dda84da459391268ebf994716))
+
+## [0.84.8](https://github.com/minekube/gate/compare/v0.84.7...v0.84.8) (2026-12-14)
+
+
+### Bug Fixes
+
+* **proxy:** close backend sockets on handshake errors and sync auth session state ([#1428](https://github.com/minekube/gate/issues/1428)) ([e5cbd29](https://github.com/minekube/gate/commit/e5cbd2914441e70abbff32321617229557b9e4fa))
+
+## [0.84.7](https://github.com/minekube/gate/compare/v0.84.6...v0.84.7) (2026-12-14)
+
+
+### Bug Fixes
+
+* **proxy:** guard shared session id with the player registry lock ([#1426](https://github.com/minekube/gate/issues/1426)) ([3bb8f04](https://github.com/minekube/gate/commit/3bb8f048e51e89c638342dc2a7f25df84dfbfe1f))
+
+## [0.84.6](https://github.com/minekube/gate/compare/v0.84.5...v0.84.6) (2026-12-14)
+
+
+### Bug Fixes
+
+* **proxy:** snapshot player registry in DisconnectAll and Players ([#1424](https://github.com/minekube/gate/issues/1424)) ([a7d68a4](https://github.com/minekube/gate/commit/a7d68a494ed6151fb8c00bc17ad14806ba3886aa))
+
+## [0.84.5](https://github.com/minekube/gate/compare/v0.84.4...v0.84.5) (2026-12-14)
+
+
+### Bug Fixes
+
+* **proxy:** synchronize backend listen-phase watcher lifecycle ([#1422](https://github.com/minekube/gate/issues/1422)) ([eb028bd](https://github.com/minekube/gate/commit/eb028bd4ac9be17e5b874eaeb2c4789331bc3aa3))
+
+## [0.84.4](https://github.com/minekube/gate/compare/v0.84.3...v0.84.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* **bedrock:** keep JSON-decoded port overrides readable, de-flake the managed-port reservation ([#1417](https://github.com/minekube/gate/issues/1417)) ([b0a892e](https://github.com/minekube/gate/commit/b0a892e507149434502a7841cf88b345c1319e89))
+
+## [0.84.3](https://github.com/minekube/gate/compare/v0.84.2...v0.84.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **bedrock:** render the managed Geyser transport for the java engine too ([#1415](https://github.com/minekube/gate/issues/1415)) ([0bd4994](https://github.com/minekube/gate/commit/0bd4994d191e54577ec1fbbff5fb894c0840215b))
+
+## [0.84.2](https://github.com/minekube/gate/compare/v0.84.1...v0.84.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **bedrock:** pin the managed Geyser transport so the geyserlite 26.70 bump cannot go NetherNet-only ([#1413](https://github.com/minekube/gate/issues/1413)) ([74e46ad](https://github.com/minekube/gate/commit/74e46ad28fa5e74d54aa311e81b64da661672144))
+
+## [0.84.1](https://github.com/minekube/gate/compare/v0.84.0...v0.84.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **deps:** update vialite to v0.3.13 ([#1411](https://github.com/minekube/gate/issues/1411)) ([5c12745](https://github.com/minekube/gate/commit/5c12745597e3f775118b5d9c4aed726d10566cc1))
+
+## [0.84.0](https://github.com/minekube/gate/compare/v0.83.4...v0.84.0) (2026-12-08)
+
+
+### Features
+
+* **java:** support Minecraft 26.4 (protocol 778) ([#1408](https://github.com/minekube/gate/issues/1408)) ([987ad0d](https://github.com/minekube/gate/commit/987ad0d2f595612aeb3f399a5c965d362c55eaa7))
+
+## [0.83.4](https://github.com/minekube/gate/compare/v0.83.3...v0.83.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* **release:** publish binaries and images without waiting on a macOS runner ([#1405](https://github.com/minekube/gate/issues/1405)) ([2012dc0](https://github.com/minekube/gate/commit/2012dc0fdcf1586105d182cf7c6837714fefb823))
+
+## [0.83.3](https://github.com/minekube/gate/compare/v0.83.2...v0.83.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **proxy:** coalesce forwarded backend packets into one socket write per burst ([#1398](https://github.com/minekube/gate/issues/1398)) ([008dde8](https://github.com/minekube/gate/commit/008dde81ff38a1465b3569fcd6dadcab45116101))
+
+## [0.83.2](https://github.com/minekube/gate/compare/v0.83.1...v0.83.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **lite:** route Minecraft 26.4 hosts that carry query properties ([#1399](https://github.com/minekube/gate/issues/1399)) ([73a2fa2](https://github.com/minekube/gate/commit/73a2fa2c13dabb6a714f08aa16adca903f63bcb1))
+
+## [0.83.1](https://github.com/minekube/gate/compare/v0.83.0...v0.83.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **bedrock:** close the Geyser update temp file before replacing the JAR ([#1396](https://github.com/minekube/gate/issues/1396)) ([02ab7a6](https://github.com/minekube/gate/commit/02ab7a600d3dcbd0d1f645986fd32bf25e85eac5))
+
+## [0.83.0](https://github.com/minekube/gate/compare/v0.82.3...v0.83.0) (2026-11-29)
+
+
+### Features
+
+* **bedrock:** opt-in backend identity a backend Floodgate can resolve ([5fc466a](https://github.com/minekube/gate/commit/5fc466a0cb8445023c6796f70606ee6da2821991))
+* **bedrock:** opt-in backend identity a backend Floodgate can resolve ([fd41aaa](https://github.com/minekube/gate/commit/fd41aaae9817f444a88835bd2589c7053b12ffde)), closes [#1389](https://github.com/minekube/gate/issues/1389)
+* **bedrock:** opt-in backend identity a backend Floodgate can resolve ([#1391](https://github.com/minekube/gate/issues/1391)) ([5fc466a](https://github.com/minekube/gate/commit/5fc466a0cb8445023c6796f70606ee6da2821991))
+
+## [0.82.3](https://github.com/minekube/gate/compare/v0.82.2...v0.82.3) (2026-11-22)
+
+
+### Bug Fixes
+
+* **bedrock:** warn when a dot usernameFormat will be rewritten to an underscore ([#1384](https://github.com/minekube/gate/issues/1384)) ([73351d0](https://github.com/minekube/gate/commit/73351d02ba0b7e986a3f60b69d2eaf429fc7f5c5))
+
+## [0.82.2](https://github.com/minekube/gate/compare/v0.82.1...v0.82.2) (2026-11-22)
+
+
+### Bug Fixes
+
+* **netmc:** bound the farewell write so a stuck client cannot hold the close ([5798ed8](https://github.com/minekube/gate/commit/5798ed85d3c5b87c03ff14e1bd2081561d28db0a))
+* **proxy:** release a registration whose move outlived its budget ([b4aee30](https://github.com/minekube/gate/commit/b4aee308bd30922b8896583e80f3207134f08f1a))
+* **proxy:** release registrations a stuck farewell write or a parked move keeps alive ([4ed1db1](https://github.com/minekube/gate/commit/4ed1db107942bf9f51a4583353bae93b286d720c))
+* **proxy:** report the budget close through the player connection ([6304c61](https://github.com/minekube/gate/commit/6304c6172f731fe2fbc78fe30e8e6ae4fbad5a2c))
+
+## [0.82.1](https://github.com/minekube/gate/compare/v0.82.0...v0.82.1) (2026-11-22)
+
+
+### Bug Fixes
+
+* **proxy:** supersede a session that is already being kicked instead of refusing the reconnect ([#1383](https://github.com/minekube/gate/issues/1383)) ([a048d09](https://github.com/minekube/gate/commit/a048d09fc2d7d675525a7eddd96cc14de34fd67b))
+
+## [0.82.0](https://github.com/minekube/gate/compare/v0.81.1...v0.82.0) (2026-11-18)
+
+
+### Features
+
+* make the backend server brand suffix configurable and overridable per session ([#1381](https://github.com/minekube/gate/issues/1381)) ([e7fe3df](https://github.com/minekube/gate/commit/e7fe3df14f68469434d80df95000ca0f195b6e7c))
+
+## [0.81.1](https://github.com/minekube/gate/compare/v0.81.0...v0.81.1) (2026-11-14)
+
+
+### Bug Fixes
+
+* **bedrock:** withhold Floodgate plugin messages without backendFloodgate ([#1379](https://github.com/minekube/gate/issues/1379)) ([d84488a](https://github.com/minekube/gate/commit/d84488a0e56da95f942b6e35cf661c3bfb5cb1f3))
+
+## [0.81.0](https://github.com/minekube/gate/compare/v0.80.4...v0.81.0) (2026-11-14)
+
+
+### Features
+
+* **bedrock:** make the backendFloodgate link-promotion decision visible per join ([#1376](https://github.com/minekube/gate/issues/1376)) ([0bb23a6](https://github.com/minekube/gate/commit/0bb23a62a4b0ae9e2f834dd4ba7187e9b2f4fe81))
+
+## [0.80.4](https://github.com/minekube/gate/compare/v0.80.3...v0.80.4) (2026-11-14)
+
+
+### Bug Fixes
+
+* **bedrock:** withhold Floodgate plugin messages a backend Floodgate would kick on ([f6159f4](https://github.com/minekube/gate/commit/f6159f4947f02b5627a2e84b9c85def5eb96e097))
+
+## [0.80.3](https://github.com/minekube/gate/compare/v0.80.2...v0.80.3) (2026-11-13)
+
+
+### Bug Fixes
+
+* **release:** retry only the registry read-after-write race when publishing images, and verify the tags ([#1369](https://github.com/minekube/gate/issues/1369)) ([c4ef299](https://github.com/minekube/gate/commit/c4ef2990922fd80f8b403da241453af83cde62c6))
+
+## [0.80.2](https://github.com/minekube/gate/compare/v0.80.1...v0.80.2) (2026-11-13)
+
+
+### Bug Fixes
+
+* **gate:** un-scale the connection deadlines, split writeTimeout, and name deadline closes ([#1342](https://github.com/minekube/gate/issues/1342)) ([c4314b3](https://github.com/minekube/gate/commit/c4314b3ca4015fb713f448f3d0b655ffb83c94a2))
+
+## [0.80.1](https://github.com/minekube/gate/compare/v0.80.0...v0.80.1) (2026-11-13)
+
+
+### Bug Fixes
+
+* **proxy:** deliver a CONFIG-phase backend disconnect and release the player ([#1337](https://github.com/minekube/gate/issues/1337)) ([baceab6](https://github.com/minekube/gate/commit/baceab6f66b51226cfd8e57017a50b4e38d6dd13))
+
+## [0.80.0](https://github.com/minekube/gate/compare/v0.79.1...v0.80.0) (2026-11-13)
+
+
+### Features
+
+* **netmc:** expose bounded terminal I/O diagnostics ([#1156](https://github.com/minekube/gate/issues/1156)) ([1878ee8](https://github.com/minekube/gate/commit/1878ee895b59111be05c7542f29f3f12192a8d3a))
+
+## [0.79.1](https://github.com/minekube/gate/compare/v0.79.0...v0.79.1) (2026-11-13)
+
+
+### Bug Fixes
+
+* **geyser:** honor an optional PROXY protocol header on the Geyser listener ([#1278](https://github.com/minekube/gate/issues/1278)) ([3249670](https://github.com/minekube/gate/commit/3249670a519369d3c787dd7c5c95a8a4bc3f410f))
+* **proxy:** log rate-limited logins and send the kick reason ([#1295](https://github.com/minekube/gate/issues/1295)) ([1443571](https://github.com/minekube/gate/commit/14435718b92531f205a237e6f73cbc12e400617b))
+
+## [0.79.0](https://github.com/minekube/gate/compare/v0.78.0...v0.79.0) (2026-11-13)
+
+
+### Features
+
+* **gate:** generate a config file on first start behind --init-config ([#1339](https://github.com/minekube/gate/issues/1339)) ([ab04761](https://github.com/minekube/gate/commit/ab04761e8a06049b96cc30f7a375486081d217f8))
+
+## [0.78.0](https://github.com/minekube/gate/compare/v0.77.1...v0.78.0) (2026-11-11)
+
+
+### Features
+
+* **config:** make the builtin-command permission refusal message configurable ([#1358](https://github.com/minekube/gate/issues/1358)) ([1e0cc32](https://github.com/minekube/gate/commit/1e0cc32db70cbeda41ad5f717f9be7811140235f))
+
+## [0.77.1](https://github.com/minekube/gate/compare/v0.77.0...v0.77.1) (2026-11-11)
+
+
+### Bug Fixes
+
+* **ping:** keep unmodeled status members (forgeData/neoforgeData) when re-encoding a ping ([9f7aef8](https://github.com/minekube/gate/commit/9f7aef8f25fa8db0091d4c175ccc23d1759d959c))
+* **ping:** keep unmodeled status members when re-encoding a ping ([bf8d7fb](https://github.com/minekube/gate/commit/bf8d7fbbaeb53d61cda1639051a958371cd06199))
+
+## [0.77.0](https://github.com/minekube/gate/compare/v0.76.3...v0.77.0) (2026-11-09)
+
+
+### Features
+
+* **config:** allow overriding the advertised version name ([de49230](https://github.com/minekube/gate/commit/de49230080ddf2905f24613a6d367379e190fb5a))
+* **config:** allow overriding the advertised version name ([4509cc0](https://github.com/minekube/gate/commit/4509cc07dff2f5ebd3dbcff1396fcf0253a9e2d3))
+
+## [0.76.3](https://github.com/minekube/gate/compare/v0.76.2...v0.76.3) (2026-11-07)
+
+
+### Bug Fixes
+
+* **network:** forward an undecodable backend command tree instead of closing the session ([354190f](https://github.com/minekube/gate/commit/354190f780aaa33ed404454a8890e4d62ababdb5))
+* **network:** forward an undecodable backend command tree instead of closing the session ([354190f](https://github.com/minekube/gate/commit/354190f780aaa33ed404454a8890e4d62ababdb5))
+* **network:** forward an undecodable backend command tree instead of closing the session ([cb6c9c1](https://github.com/minekube/gate/commit/cb6c9c1857ab0211c1522ff9851fab21ed118412))
+
+## [0.76.2](https://github.com/minekube/gate/compare/v0.76.1...v0.76.2) (2026-11-04)
+
+
+### Bug Fixes
+
+* **deps:** update geyserlite to v0.7.6 ([#1350](https://github.com/minekube/gate/issues/1350)) ([da65eb5](https://github.com/minekube/gate/commit/da65eb5510ee89146a255f12fffe2ca164cce6d3))
+
+## [0.76.1](https://github.com/minekube/gate/compare/v0.76.0...v0.76.1) (2026-11-04)
+
+
+### Bug Fixes
+
+* **deps:** update vialite to v0.3.12 ([#1348](https://github.com/minekube/gate/issues/1348)) ([0916ae6](https://github.com/minekube/gate/commit/0916ae662c26b1b1137f429f9c12ad08541ef51e))
+
+## [0.76.0](https://github.com/minekube/gate/compare/v0.75.17...v0.76.0) (2026-11-03)
+
+
+### Features
+
+* **config:** add config.permissions to grant builtin commands per player ([#1345](https://github.com/minekube/gate/issues/1345)) ([8817fe5](https://github.com/minekube/gate/commit/8817fe526aba7ce0e67f99840f140fdb3648c0b1))
+
 ## [0.75.17](https://github.com/minekube/gate/compare/v0.75.16...v0.75.17) (2026-11-01)
 
 
