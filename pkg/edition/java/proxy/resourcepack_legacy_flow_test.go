@@ -48,8 +48,7 @@ func TestLegacyResourcePackPlayFlow(t *testing.T) {
 			player.resourcePackHandler = resourcepack.NewHandler(player, event.Nop)
 			originalServer := &serverConnection{player: player, connection: original, connPhase: phase.VanillaBackendPhase, log: logr.Discard()}
 			currentServer := &serverConnection{player: player, connection: current, connPhase: phase.VanillaBackendPhase, log: logr.Discard()}
-			player.connectedServer_ = currentServer
-			player.connInFlight = currentServer
+			player.setConnectedServer(originalServer)
 			backendHandler := &backendPlaySessionHandler{serverConn: originalServer, log: logr.Discard()}
 			clientHandler := &clientPlaySessionHandler{player: player, log: logr.Discard()}
 			request := &packet.ResourcePackRequest{URL: "https://example.invalid/pack.zip", Required: required}
@@ -62,6 +61,8 @@ func TestLegacyResourcePackPlayFlow(t *testing.T) {
 			if !ok || got.URL != request.URL || got.Required != required {
 				t.Fatalf("client request = %#v", client.writtenPackets[0])
 			}
+			// 切り替え後に旧接続から届いた要求は破棄されるため、応答待ちの間に切り替える。
+			player.setConnectedServer(currentServer)
 			for _, status := range []packet.ResponseStatus{packet.AcceptedResourcePackResponseStatus, packet.SuccessfulResourcePackResponseStatus} {
 				response := &packet.ResourcePackResponse{Status: status}
 				runResourcePackFlow(t, func() {

@@ -28,7 +28,7 @@ concurrency:
 jobs:
   deploy:
     name: deploy docs
-    if: github.ref == 'refs/heads/master' || inputs.target == 'canary'
+    if: github.repository == 'minekube/gate' && (github.ref == 'refs/heads/master' || inputs.target == 'canary')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
