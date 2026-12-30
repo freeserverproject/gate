@@ -51,7 +51,13 @@ type clientPlaySessionHandler struct {
 	chatTimeKeeper         chatTimeKeeper
 	outstandingTabComplete *packet.TabCompleteRequest
 
+	// configStarted says that the client was sent back to its configuration, and
+	// configSwitchFuture completes when it is there. A client that comes back to
+	// play gets a new handler.
+	configStarted      atomic.Bool
 	configSwitchFuture future.Future[any]
+	// configHandler is the one the client comes from and goes back to, nil before 1.20.2
+	configHandler *clientConfigSessionHandler
 
 	mu struct {
 		sync.RWMutex
@@ -237,6 +243,9 @@ func canForward(player *connectedPlayer) netmc.MinecraftConn {
 }
 
 func (c *clientPlaySessionHandler) Disconnected() {
+	// Unblock any switch waiting on the client's config handshake when the
+	// player departs before it completes.
+	c.configSwitchFuture.Complete(nil)
 	c.player.teardown()
 }
 
@@ -392,6 +401,15 @@ func (c *clientPlaySessionHandler) handlePluginMessage(packet *plugin.Message) {
 		})
 		_ = backendConn.WritePacket(plugin.RewriteMinecraftBrand(packet, c.player.Protocol()))
 	} else {
+		if filter := c.proxy().clientPluginMessageFilterSnapshot(); filter != nil &&
+			!filter.AllowClientPluginMessage(packet.Channel, c.player, serverConn.Server()) {
+			// Deliberately dropped without disconnecting the client: the backend
+			// must never see a message it would answer by kicking the session.
+			c.log.V(1).Info("dropped client plugin message",
+				"channel", packet.Channel, "server", serverConn.Server().ServerInfo().Name())
+			return
+		}
+
 		serverConnPhase := serverConn.phase()
 		if serverConnPhase == phase.InTransitionBackendPhase {
 			// We must bypass the currently-connected server when forwarding Forge packets.
@@ -503,6 +521,9 @@ func (c *clientPlaySessionHandler) getChannels(existingChannels int, msg *plugin
 // Handles the JoinGame packet and is responsible for handling the client-side
 // switching servers in the proxy.
 func (c *clientPlaySessionHandler) handleBackendJoinGame(pc *proto.PacketContext, joinGame *packet.JoinGame, destination *serverConnection) (err error) {
+	if destination == nil || !destination.owned() {
+		return errors.New("backend server connection is no longer active")
+	}
 	serverMc, ok := destination.ensureConnected()
 	if !ok {
 		return errors.New("no backend server connection")
@@ -540,7 +561,7 @@ func (c *clientPlaySessionHandler) handleBackendJoinGame(pc *proto.PacketContext
 	}
 
 	// Store the entity ID for sound API
-	destination.entityID = joinGame.EntityID
+	destination.setEntityID(joinGame.EntityID)
 
 	// Handle boss bars based on protocol version
 	if playerVersion.GreaterEqual(version.Minecraft_1_20_2) {
@@ -604,7 +625,7 @@ func (c *clientPlaySessionHandler) handleBackendJoinGame(pc *proto.PacketContext
 	if err = c.player.Flush(); err != nil {
 		return fmt.Errorf("error flushing buffered player packets: %w", err)
 	}
-	if serverMc.Flush() != nil {
+	if err = serverMc.Flush(); err != nil {
 		return fmt.Errorf("error flushing buffered backend packets: %w", err)
 	}
 	destination.completeJoin()
@@ -981,29 +1002,43 @@ func (c *clientPlaySessionHandler) updateTimeKeeper(t time.Time) bool {
 }
 
 func (c *clientPlaySessionHandler) handleFinishedUpdate(p *config.FinishedUpdate) {
-	if !c.player.pendingConfigurationSwitch {
+	if !c.player.pendingConfigurationSwitch.CompareAndSwap(true, false) {
 		c.log.V(1).Info("not expecting reconfiguration")
 		return
 	}
-	// Complete client switch
-	if !c.player.MinecraftConn.SwitchSessionHandler(state.Config) {
-		panic("expected client to have config session handler")
+	// Complete client switch. A duplicate FinishedUpdate is ignored because the
+	// pending flag was cleared atomically above.
+	if c.configHandler != nil {
+		c.configHandler.nextCycle()
 	}
+	if !c.player.MinecraftConn.SwitchSessionHandler(state.Config) {
+		c.log.Error(errors.New("expected client to have config session handler"), "failed to switch client session handler to config")
+		c.configSwitchFuture.Complete(nil)
+		return
+	}
+	// Only a server the player is already on asked for this reconfiguration and
+	// waits for the answer. In a switch or a redirect after a kick Gate itself
+	// asked the client: the next server is still in its own configuration and ends
+	// the connection when it reads an answer to a question it never asked.
 	serverConn := c.player.connectedServer()
 	if serverConn != nil {
 		smc, ok := serverConn.ensureConnected()
-		if !ok {
-			return
+		if ok {
+			go func() {
+				if err := smc.WritePacket(p); err != nil {
+					c.log.Error(err, "error writing finished update packet to backend")
+					serverConn.failOver(c.log)
+					return
+				}
+				if !smc.SwitchSessionHandler(state.Config) {
+					err := errors.New("failed to switch session handler")
+					c.log.Error(err, "expected to switch backend session handler to config state")
+					serverConn.disconnect()
+					return
+				}
+				smc.SetAutoReading(true)
+			}()
 		}
-		go func() {
-			_ = smc.WritePacket(p)
-			if !smc.SwitchSessionHandler(state.Config) {
-				err := errors.New("failed to switch session handler")
-				c.log.Error(err, "expected to switch session handler to config state")
-				panic(err)
-			}
-			smc.SetAutoReading(true)
-		}()
 	}
 	c.configSwitchFuture.Complete(nil)
 }
@@ -1034,9 +1069,11 @@ func (c *clientPlaySessionHandler) doSwitch() *future.Future[any] {
 
 	existingConn := c.player.connectedServer()
 	if existingConn != nil {
-		// Shut down the existing server connection.
-		c.player.setConnectedServer(nil)
-		existingConn.disconnect()
+		// Shut down the existing server connection only while it is still the
+		// current one; a concurrent switch may already have installed another.
+		if c.player.clearConnectedServerIf(existingConn) {
+			existingConn.disconnect()
+		}
 
 		// Send keep alive to try to avoid timeouts
 		if netmc.SendKeepAlive(c.player) != nil {
@@ -1059,7 +1096,10 @@ func (c *clientPlaySessionHandler) doSwitch() *future.Future[any] {
 		}
 	}
 
-	c.player.switchToConfigState()
+	// The last server may have asked the client already, and it may have answered
+	if c.configStarted.CompareAndSwap(false, true) {
+		c.player.startConfiguration()
+	}
 
 	return &c.configSwitchFuture
 }

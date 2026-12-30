@@ -45,11 +45,19 @@ type Players interface {
 
 type players struct {
 	mu   sync.RWMutex // Protects following fields
-	list map[uuid.UUID]*connectedPlayer
+	list map[uuid.UUID]serverPlayer
+}
+
+// serverPlayer records which serverConnection registered the player on this
+// server. Removal is value-scoped to that connection so a stale connection's
+// Disconnected cannot evict the player after reconnecting to the same server.
+type serverPlayer struct {
+	player *connectedPlayer
+	conn   *serverConnection
 }
 
 func newPlayers() *players {
-	return &players{list: map[uuid.UUID]*connectedPlayer{}}
+	return &players{list: map[uuid.UUID]serverPlayer{}}
 }
 
 // Len returns the size of the players list
@@ -64,8 +72,8 @@ func (p *players) Range(fn func(p Player) bool) {
 	p.mu.RLock()
 	list := p.list
 	p.mu.RUnlock()
-	for _, player := range list {
-		if !fn(player) {
+	for _, entry := range list {
+		if !fn(entry.player) {
 			return
 		}
 	}
@@ -84,17 +92,24 @@ func PlayersToSlice[R any](p Players) []R {
 	return s
 }
 
-func (p *players) add(players ...*connectedPlayer) {
-	p.mu.Lock()
-	for _, player := range players {
-		p.list[player.ID()] = player
+// addConn registers player for a specific backend connection.
+func (p *players) addConn(conn *serverConnection, player *connectedPlayer) {
+	if conn == nil || player == nil {
+		return
 	}
+	p.mu.Lock()
+	p.list[player.ID()] = serverPlayer{player: player, conn: conn}
 	p.mu.Unlock()
 }
 
-func (p *players) remove(players ...*connectedPlayer) {
+// removeConn removes player only if this connection is the one currently
+// registered for them on this server.
+func (p *players) removeConn(conn *serverConnection, player *connectedPlayer) {
+	if conn == nil || player == nil {
+		return
+	}
 	p.mu.Lock()
-	for _, player := range players {
+	if entry, ok := p.list[player.ID()]; ok && entry.conn == conn {
 		delete(p.list, player.ID())
 	}
 	p.mu.Unlock()
@@ -229,10 +244,26 @@ type serverConnection struct {
 	log    logr.Logger
 
 	previousServer *registeredServer // nil-able
+	// replaces is the connection the player leaves if this one succeeds, guarded by player.mu
+	replaces *serverConnection
+	// onSwitchFailed takes care of the player, who lost this connection while a
+	// switch was on its way, and failedOver says that this has begun. Both are
+	// guarded by player.mu, see leaveToSwitch.
+	onSwitchFailed func()
+	failedOver     bool
 
 	completedJoin      atomic.Bool
 	gracefulDisconnect atomic.Bool
-	pendingPings       *lru.SyncCache[int64, time.Time]
+	// playerMovedOn is claimed by the one who takes care of the player after
+	// their current server is gone, see claimPlayer.
+	playerMovedOn atomic.Bool
+	// switchJoinPending is armed when a proxy-style reconfiguration cycle on this
+	// reused backend connection completed (the backend is a proxy behind Gate,
+	// e.g. a Connect tunnel, doing a /server switch). The next JoinGame from the
+	// backend is the switch's JoinGame and must be forwarded to the client; any
+	// later one is a duplicate.
+	switchJoinPending atomic.Bool
+	pendingPings      *lru.SyncCache[int64, time.Time]
 
 	entityID int // entity ID of the player on this server connection
 
@@ -472,6 +503,14 @@ func (s *serverConnection) connect(ctx context.Context) (result *connectionResul
 	if err != nil {
 		return nil, fmt.Errorf("error connecting to backend server %q: %w", s.server.ServerInfo().Name(), err)
 	}
+	// Close the dialed socket on any error before the netmc connection below
+	// takes ownership of it.
+	connOwned := true
+	defer func() {
+		if connOwned {
+			_ = conn.Close()
+		}
+	}()
 	// A dynamic backend is dialled through the translation bridge. Keep the
 	// bridge's failure reader with this connection, so the login teardown can
 	// name the backend the bridge could not reach.
@@ -507,11 +546,16 @@ func (s *serverConnection) connect(ctx context.Context) (result *connectionResul
 	)
 	serverMc, readLoop := netmc.NewMinecraftConn(
 		logCtx, conn, proto.ClientBound,
-		time.Duration(s.config().ReadTimeout)*time.Millisecond,
-		time.Duration(s.config().ConnectionTimeout)*time.Millisecond,
+		time.Duration(s.config().ReadTimeout),
+		time.Duration(s.config().WriteTimeout),
 		s.config().Compression.Level,
 		nil, // backend connections are trusted; no serverbound rate limit
 	)
+	// From here on the netmc connection owns the dialed socket; closing
+	// serverMc closes the underlying conn.
+	connOwned = false
+	// Buffered so a late result never blocks a handler after startHandshake
+	// exits early on cancellation or skipped activation.
 	resultChan := make(chan *connResponse, 1)
 
 	// Kick off the connection process...
@@ -542,10 +586,11 @@ func (s *serverConnection) connect(ctx context.Context) (result *connectionResul
 	s.mu.Unlock()
 
 	debug.Info("establishing player connection with server...")
-	return s.startHandshake(readLoop, resultChan)
+	return s.startHandshake(ctx, readLoop, resultChan)
 }
 
 func (s *serverConnection) startHandshake(
+	ctx context.Context,
 	readLoop func(),
 	resultChan chan *connResponse,
 ) (*connectionResult, error) {
@@ -553,6 +598,13 @@ func (s *serverConnection) startHandshake(
 	if !ok {
 		return nil, netmc.ErrClosedConn
 	}
+	// Close the backend socket if we fail before the read loop owns it.
+	owned := true
+	defer func() {
+		if owned {
+			_ = serverMc.Close()
+		}
+	}()
 
 	// Initiate the handshake.
 	protocol := s.player.Protocol()
@@ -601,11 +653,17 @@ func (s *serverConnection) startHandshake(
 		return nil, fmt.Errorf("error writing ServerLogin packet to server connection: %w", err)
 	}
 	s.setBackendStage(backendStageLogin)
+	owned = false
 	go readLoop()
 
-	// Block until we get a result
-	r := <-resultChan
-	return r.connectionResult, r.error
+	// Block until we get a result or the request context is canceled.
+	select {
+	case r := <-resultChan:
+		return r.connectionResult, r.error
+	case <-ctx.Done():
+		s.disconnect()
+		return nil, ctx.Err()
+	}
 }
 
 func (s *serverConnection) createLegacyForwardingAddress() string {
@@ -687,31 +745,62 @@ func (s *serverConnection) ensureConnected() (backend netmc.MinecraftConn, conne
 	return s.connection, s.connection != nil
 }
 
+// owned reports whether this connection is still the player's current or
+// in-flight backend. A superseded serverConnection is owned by neither.
+func (s *serverConnection) owned() bool {
+	return s != nil && s.player != nil && s.player.ownsConnection(s)
+}
+
+func (s *serverConnection) setEntityID(id int) {
+	s.mu.Lock()
+	s.entityID = id
+	s.mu.Unlock()
+}
+
+func (s *serverConnection) getEntityID() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.entityID
+}
+
 // Ensures that this server connection remains "active": the connection is established and not
 // closed, the player is still connected to the server, and the player still remains online.
 func (s *serverConnection) active() bool {
+	if s == nil {
+		return false
+	}
 	s.mu.RLock()
 	conn := s.connection
 	s.mu.RUnlock()
 	return conn != nil && !netmc.Closed(conn) &&
 		!s.gracefulDisconnect.Load() &&
-		s.player.Active()
+		s.player.Active() && s.owned()
 }
 
 // disconnects from the server
 func (s *serverConnection) disconnect() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.disconnect0()
-}
-func (s *serverConnection) disconnect0() {
-	if s.connection != nil {
+	conn := s.connection
+	if conn == nil || !netmc.Closed(conn) {
+		// A connection that was lost before stays lost: marking it now would keep
+		// the handler of the loss from moving the player on.
 		s.gracefulDisconnect.Store(true)
-		if !netmc.Closed(s.connection) { // only close if not already closing to prevent deadlock
-			_ = netmc.CloseUnknown(s.connection)
-		}
-		s.connection = nil // nil means not connected
 	}
+	s.connection = nil // nil means not connected
+	s.mu.Unlock()
+	if conn == nil || netmc.Closed(conn) {
+		// Only close if not already closing (closeOnce would deadlock otherwise).
+		return
+	}
+	// Close outside the lock: netmc invokes the active session handler's
+	// Disconnected() synchronously from Close(), and every backend handler's
+	// teardown reads serverConnection state again (reportStalledBackend ->
+	// backendStallSnapshot, ensureConnected, ...). Go mutexes are not reentrant,
+	// so closing under s.mu deadlocked the whole teardown: a backend that ended
+	// the CONFIGURATION phase left the join parked forever (no disconnect reason
+	// reached the client, the player stayed registered and the next attempt was
+	// refused with "You are already connected to this server!").
+	_ = netmc.CloseUnknown(conn)
 }
 
 // Indicates that we have completed the plugin process.

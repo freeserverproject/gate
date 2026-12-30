@@ -34,12 +34,20 @@ config:
       §bVisit ➞ §fgithub.com/minekube/gate
     # The maximum players shown (is not the actual player limit!).
     showMaxPlayers: 1000
+    # The version name shown for this server in the client's server list.
+    # Empty advertises Gate's supported version range, e.g. "Gate 1.7.2-1.7.5-26.3".
+    # versionName: "Minekube Network"
     # The server image (optimal 64x64); a path of an image file or the base64 data uri.
     favicon: data:image/png;base64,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
     # Whether to log ping requests in the console.
     logPingRequests: false
     # Whether the proxy should present itself as Forge/FML-compatible server.
     announceForge: false
+  # Appended to the server brand a backend reports before the client sees it
+  # (the proxy label on the debug screen, F3). Set it to "" to send the
+  # backend's brand unchanged; extensions can also override it per session.
+  # Default: " (Gate by Minekube)"
+  brandSuffix: " (Gate by Minekube)"
   # Allows players transferred from other hosts via the
   # Transfer packet (Minecraft 1.20.5) to be received.
   # Default: false
@@ -56,9 +64,37 @@ config:
   # (This should be set to true in production environments.)
   # Default: false
   requireBuiltinCommandPermissions: false
+  # The message sent to a player who may not execute a builtin proxy command
+  # because a permission node is missing (only used if
+  # `requireBuiltinCommandPermissions` is true).
+  # The token {node} is replaced with the permission node the command requires,
+  # e.g. "gate.command.server". A message without the token is sent as-is.
+  # Either in simple legacy '§' format or modern text component '{"text":"...", ...}' json.
+  # Default: §cYou don't have permission to use this command (requires "{node}").
+  builtinCommandRefusedMessage: "§cYou don't have permission to use this command (requires \"{node}\")."
   # Declares the proxy commands to 1.13+ clients.
   # Default: true
   announceProxyCommands: true
+  # Builtin command permissions per player, without a Go extension.
+  # Only used if `requireBuiltinCommandPermissions` is true.
+  #   default: granted to every player with no entry under players
+  #   players: a listed player REPLACES default
+  #   deny:    explicit denials win over every grant
+  # Keys are player UUIDs (usernames are accepted case-insensitively as a
+  # convenience only). Values are permission nodes like gate.command.server,
+  # a trailing wildcard prefix like gate.command.*, or *.
+  # An invalid key or pattern fails startup validation.
+  # Example:
+  # permissions:
+  #   default:
+  #     - gate.command.server
+  #   players:
+  #     "<player-uuid>":
+  #       - gate.command.server
+  #       - gate.command.glist
+  #   deny:
+  #     "<player-uuid>":
+  #       - gate.command.send
   # Should the proxy enforce the new public key
   # security standard added in Minecraft 1.19?
   # Default: true
@@ -77,10 +113,24 @@ config:
     # It goes from -1 to 9 where zero means no compression and -1 the default.
     level: -1
   # The time Gate waits to connect to a server before timing out.
+  #
+  # This is the join budget: it covers dialing the backend, the backend login
+  # and a server switch. It does not bound how long a single write to a
+  # backend may take - that is writeTimeout.
   connectionTimeout: 5s
   # The time Gate waits to receive data from a server before timing out.
   # If you use Forge, you may need to increase this setting.
   readTimeout: 30s
+  # How long a single flush to a backend server or client may fail to drain
+  # before the connection is closed.
+  #
+  # This is the "the other side stopped reading" budget, not a response time:
+  # it counts only time spent with data buffered and not accepted by the peer.
+  # A backend that is slow to answer a join is bounded by connectionTimeout.
+  # A flush that cannot drain for this long closes the connection and is
+  # logged as a write deadline close, so it is countable in production.
+  # Set to 0 to disable the per-flush deadline.
+  writeTimeout: 10s
   # Whether to reconnect the player when disconnected from a server.
   failoverOnUnexpectedServerDisconnect: true
   # Whether to kick existing connected player when an online-mode player with the same name joins.
@@ -117,6 +167,15 @@ config:
     #libraryPath: /opt/vialite/libvialite.so
     #binaryPath: /opt/vialite/vialite
     #offline: false
+    # Optional bounds for dynamic (API-registered) ViaLite backends. In subprocess
+    # mode every dynamic backend is its own native runtime process (measured
+    # ~204 MB Pss idle; ~148 MB with a 128 MB memory cap), so a cap bounds the
+    # concurrent translation memory and a registration beyond it fails instead of
+    # forking another runtime. 0 = unlimited (the default).
+    #maxDynamicBackends: 2
+    # Per-dynamic-backend runtime heap/direct-memory cap in MB (0 = runtime
+    # default, minimum 16). Configured (static) servers are not affected.
+    #dynamicBackendMemoryMB: 128
   # Proxy protocol (HA-Proxy) determines whether Gate should support proxy protocol for players.
   # Do not enable this if you don't know what it is.
   proxyProtocol: false
@@ -277,7 +336,7 @@ config:
   # Bedrock Edition (mobile, console, Windows) cross-play support.
   # Enables Java and Bedrock players to play together through integrated Geyser and Floodgate.
   # Absolute simplest setup: replace this object with `bedrock: true`.
-  # That enables managed mode with the default geyserlite engine.
+  # That enables managed mode, which downloads and runs everything it needs.
   # See https://gate.minekube.com/guide/bedrock for detailed setup guide.
   bedrock:
     # Enable Bedrock Edition support for cross-play.
@@ -319,12 +378,24 @@ config:
     # Re-emits verified Bedrock identity data only to the listed Java backends.
     # Enable this only for backend servers you operate and trust with the same Floodgate key.
     # Incompatible with forwarding.mode: legacy and bungeeguard.
+    # With forwarding.mode: velocity only linked Bedrock players are resolvable by the
+    # backend Floodgate plugin; Gate withholds that plugin's client messages for
+    # unlinked players so it cannot kick them (see the Bedrock guide).
     # Default: disabled
     #backendFloodgate:
     #  enabled: false
     #  allowedServers:
     #    - lobby
     #    - survival
+    #
+    #  # Which backend identity an UNLINKED Bedrock player gets when
+    #  # backendFloodgate is on and forwarding.mode is velocity.
+    #  # "gate" (default) uses Gate's XUID-derived UUIDv5, the identity Connect
+    #  # also derives; a backend Floodgate cannot resolve it.
+    #  # "floodgate" uses Floodgate's own UUID for the XUID, so backend plugins
+    #  # that call the Floodgate API resolve unlinked players - at the cost of
+    #  # a different backend UUID than "gate" deployments use for the same player.
+    #  #unlinkedIdentity: gate
 
     # Managed Geyser mode: Gate automatically handles the Geyser process.
     # This is the recommended setup for most users.
@@ -333,13 +404,19 @@ config:
       # Default: false
       enabled: false
 
-      # Managed engine. "geyserlite" is the default native engine.
-      # Set to "java" to use the current Java Geyser Standalone JAR runner.
-      # Default: "geyserlite"
-      #engine: "geyserlite"
+      # Which program translates Bedrock. This is the only setting to change to go
+      # from one to another.
+      # "auto" downloads Geyserite, or geyserlite while only that already supports
+      # the newest Bedrock. Without the internet it is what was downloaded before.
+      # "geyserite" is a port of Geyser to Rust, and needs the least memory.
+      # "geyserlite" is Geyser as a native program.
+      # "java" is the JAR of Geyser Standalone, and needs Java.
+      # Default: "auto"
+      #engine: "auto"
 
       # Geyserlite-specific managed settings.
-      # These fields only affect engine: "geyserlite".
+      # These fields only affect engine: "geyserlite". With one of them except
+      # extraArgs, that is also the engine if none is set.
       geyserlite:
         # Runtime mode. "subprocess" isolates native crashes from Gate.
         # Set to "embedded" for in-process shared library loading.
@@ -384,8 +461,34 @@ config:
         #  - "-Xmx1G"
         #  - "-XX:+UseG1GC"
 
-      # Backward compatibility: the engine-specific fields above are also still
-      # accepted directly under managed, but the nested form is clearer.
+      # Geyserite-specific managed settings.
+      # These fields only affect the engines "geyserite" and "auto".
+      geyserite:
+        # A program that you installed yourself, as a path or a name from PATH.
+        # Gate then downloads none.
+        # Default: ""
+        #binaryPath: "/opt/geyserite/geyserite"
+
+        # The release to download, see https://github.com/minekube/geyserite/releases
+        # Default: "", which is the newest one
+        #version: "0.2.0"
+
+        # Directory for its data (config, NetherNet identity, caches, logs).
+        # Keep it between starts, Gate must be able to write to it.
+        # Default: ".geyserite"
+        #dataDir: ".geyserite"
+
+        # The most memory it may use, such as "512m". Without it, Geyserite
+        # stays within the memory of its container or of the machine.
+        # Default: ""
+        #memoryLimit: "512m"
+
+        # Additional arguments. There is no JVM, so JVM options do nothing.
+        # Default: []
+        #extraArgs: []
+
+      # Backward compatibility: the geyserlite and java fields above are also
+      # still accepted directly under managed, but the nested form is clearer.
 
       # Custom overrides for the auto-generated Geyser config.
       # This allows you to customize the Geyser config.
@@ -396,6 +499,18 @@ config:
           # UDP port for Bedrock clients to connect to.
           # Default: 19132
           port: 19132
+          # Geyser 26.70 made NetherNet the default transport and removed
+          # RakNet-only, which would stop this UDP port serving RakNet clients.
+          # Gate always renders an explicit transport for EVERY managed engine
+          # (see engine above): "both" keeps RakNet on this UDP port and adds
+          # NetherNet on TCP <port> (built-in signaling) and UDP <port+1>
+          # (WebRTC), so open all three. Set "nethernet" for NetherNet only, or
+          # set webrtc-port to move the WebRTC UDP port. The geyserlite and
+          # geyserite engines pre-check these sockets before starting; the java
+          # engine reports the same bind failure from Geyser itself.
+          # See https://gate.minekube.com/guide/bedrock
+          #transport: both
+          #webrtc-port: 19133
           # Server list display names
           motd1: 'Gate + Geyser Cross-Play'
           motd2: 'Java & Bedrock Together!'

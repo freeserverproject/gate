@@ -22,13 +22,14 @@ import (
 	"go.minekube.com/gate/pkg/gate/proto"
 	"go.minekube.com/gate/pkg/internal/future"
 	connectiontelemetry "go.minekube.com/gate/pkg/telemetry/connection"
+	"go.uber.org/atomic"
 )
 
 type clientConfigSessionHandler struct {
 	player *connectedPlayer
 	log    logr.Logger
 
-	configSwitchDone future.Future[any]
+	finishedUpdate atomic.Bool
 
 	mu struct {
 		sync.Mutex
@@ -37,7 +38,17 @@ type clientConfigSessionHandler struct {
 		pluginMessagesOverflowed bool
 		brandChannel             string
 		brandForwardedServer     *serverConnection
+		modListForwardedServer   *serverConnection
 		readyServer              *serverConnection
+		// configSwitchDone completes when the client has finished the current
+		// configuration cycle.
+		configSwitchDone *future.Future[any]
+		// finishSent says that the client was told about the end of the current
+		// configuration cycle. It is in play from then on, and still has to say so.
+		finishSent bool
+		// packsAskedBy are the servers whose question for the known packs the client
+		// has not answered yet, in the order of its answers.
+		packsAskedBy []*serverConnection
 		// knownPacks holds the client's ServerboundKnownPacks reply when it
 		// arrives before the backend config connection can take it. Dropping
 		// that packet stalls the backend's CONFIGURATION stream forever (no
@@ -52,10 +63,63 @@ type clientConfigSessionHandler struct {
 func newClientConfigSessionHandler(
 	player *connectedPlayer,
 ) *clientConfigSessionHandler {
-	return &clientConfigSessionHandler{
+	h := &clientConfigSessionHandler{
 		player: player,
 		log:    player.log.WithName("clientConfigSessionHandler"),
 	}
+	h.mu.configSwitchDone = future.New[any]()
+	return h
+}
+
+// nextCycle starts a new client configuration cycle; the same handler is
+// reused across 1.20.2+ server switches, so per-cycle state must reset. It has to
+// before the handler is active again: whoever finds it active would take the end
+// of the last cycle for the end of this one.
+func (h *clientConfigSessionHandler) nextCycle() {
+	h.finishedUpdate.Store(false)
+	h.mu.Lock()
+	h.mu.readyServer = nil
+	// With the completed one of the last cycle the next server would be told that
+	// the client has finished before it has. Answers of the client that are still
+	// on their way, such as to a keep alive, would then reach that server too late.
+	h.mu.configSwitchDone = future.New[any]()
+	h.mu.finishSent = false
+	h.mu.Unlock()
+}
+
+// awaitTurn reports whether next has to wait before it may configure the client,
+// and calls f when that is over: the client has answered to the end of the current
+// configuration, or the server that would have ended it is lost.
+func (h *clientConfigSessionHandler) awaitTurn(next *serverConnection, f func()) bool {
+	h.mu.Lock()
+	done, wait := h.mu.configSwitchDone, h.mu.finishSent || h.player.configuringServer() != next
+	h.mu.Unlock()
+	if wait {
+		done.ThenAccept(func(any) { f() })
+	}
+	return wait
+}
+
+// serverLost hands the client to the server that waits for its turn, if any. A
+// client that was told about the end still has to answer first.
+func (h *clientConfigSessionHandler) serverLost() {
+	h.mu.Lock()
+	if h.mu.finishSent {
+		h.mu.Unlock()
+		return
+	}
+	done := h.mu.configSwitchDone
+	h.mu.configSwitchDone = future.New[any]() // for the end by the next server
+	h.mu.Unlock()
+	done.Complete(nil)
+}
+
+// switchDone returns the future that completes when the client has finished the
+// current configuration cycle.
+func (h *clientConfigSessionHandler) switchDone() *future.Future[any] {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.mu.configSwitchDone
 }
 
 // Disconnected is called when the player disconnects.
@@ -88,12 +152,20 @@ func (h *clientConfigSessionHandler) HandlePacket(pc *proto.PacketContext) {
 			h.forwardConfigPacketToBackend(pc)
 		}
 	case *config.FinishedUpdate:
-		h.player.SetActiveSessionHandler(state.Play, newClientPlaySessionHandler(h.player))
-		h.configSwitchDone.Complete(nil)
+		if !h.finishedUpdate.CompareAndSwap(false, true) {
+			h.log.V(1).Info("ignoring duplicate config finished update")
+			return
+		}
+		// The play handler may start the next cycle
+		done := h.switchDone()
+		play := newClientPlaySessionHandler(h.player)
+		play.configHandler = h
+		h.player.SetActiveSessionHandler(state.Play, play)
+		done.Complete(nil)
 	case *plugin.Message:
 		h.handlePluginMessage(p)
 	case *packet.PingIdentify:
-		if s := h.player.connectionInFlight(); s != nil {
+		if s := h.player.configuringServer(); s != nil {
 			smc, ok := s.ensureConnected()
 			if ok {
 				_ = smc.WritePacket(p)
@@ -117,7 +189,7 @@ func (h *clientConfigSessionHandler) HandlePacket(pc *proto.PacketContext) {
 // indefinitely (observed with the client's Accept Code Of Conduct never reaching
 // Paper, whose ServerCodeOfConductConfigurationTask then never completes).
 func (h *clientConfigSessionHandler) forwardConfigPacketToBackend(pc *proto.PacketContext) {
-	serverConn := h.player.connectionInFlightOrConnectedServer()
+	serverConn := h.player.configuringServer()
 	if serverConn == nil {
 		return
 	}
@@ -146,13 +218,23 @@ func (h *clientConfigSessionHandler) handleBackendFinishUpdate(serverConn *serve
 	if brand != "" {
 		h.writeBrandPacketTo(serverConn, brand)
 	}
+	h.writeModListPacketTo(serverConn)
 
+	// Taken before the client is asked, as its answer may start the next cycle
+	h.mu.Lock()
+	if s := h.player.configuringServer(); s != nil && s != serverConn {
+		h.mu.Unlock()
+		return nil // lost meanwhile, the client may belong to the next server
+	}
+	done := h.mu.configSwitchDone
+	h.mu.finishSent = true
+	h.mu.Unlock()
 	if err := h.player.WritePacket(p); err != nil {
 		return nil
 	}
 	h.player.SetOutboundState(state.Play)
 
-	return &h.configSwitchDone
+	return done
 }
 
 func handleResourcePackResponse(p *packet.ResourcePackResponse, handler resourcepack.Handler, log logr.Logger) bool {
@@ -180,12 +262,19 @@ func (h *clientConfigSessionHandler) handlePluginMessage(p *plugin.Message) {
 			h.writeBrandPacketTo(readyServer, brand)
 		}
 		return
+	} else if plugin.IsModList(p) {
+		// 26.4+ clients send minecraft:mod_list once per session, right after the
+		// brand. Keep it and hand it to the backend once it can take it.
+		h.player.setClientModList(append([]byte(nil), p.Data...))
+		if readyServer := h.readyServer(); readyServer != nil {
+			h.writeModListPacketTo(readyServer)
+		}
+		return
 	} else if bungeecord.IsBungeeCordMessage(p) {
 		return
-	} else if h.enqueuePluginMessage(h.player.connectionInFlightOrConnectedServer(), p) {
+	} else if serverConn := h.player.configuringServer(); h.enqueuePluginMessage(serverConn, p) {
 		return
 	} else {
-		serverConn := h.player.connectionInFlightOrConnectedServer()
 		if serverConn == nil {
 			return
 		}
@@ -200,7 +289,7 @@ func (h *clientConfigSessionHandler) handlePluginMessage(p *plugin.Message) {
 
 		// Handling this stuff async means that we should probably pause
 		// the connection while we toss this off into another pool
-		serverConn.player.SetAutoReading(false)
+		h.player.SetAutoReading(false)
 		event.FireParallel(h.event(), &PluginMessageEvent{
 			source:     serverConn,
 			target:     h.player,
@@ -216,9 +305,52 @@ func (h *clientConfigSessionHandler) handlePluginMessage(p *plugin.Message) {
 					})
 				}
 			}
-			serverConn.player.SetAutoReading(true)
+			if h.player.configuringServer() == serverConn {
+				h.player.SetAutoReading(true)
+			}
 		})
 	}
+}
+
+// readyServer returns the backend connection that is ready for direct config
+// plugin messages, if any.
+func (h *clientConfigSessionHandler) readyServer() *serverConnection {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.mu.readyServer
+}
+
+// writeModListPacketTo replays the client's minecraft:mod_list payload to a
+// backend, once per backend connection.
+func (h *clientConfigSessionHandler) writeModListPacketTo(serverConn *serverConnection) {
+	if serverConn == nil {
+		return
+	}
+	modList := h.player.ClientModList()
+	if modList == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.mu.modListForwardedServer == serverConn {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+
+	smc, ok := serverConn.ensureConnected()
+	if !ok {
+		return
+	}
+	if err := smc.WritePacket(&plugin.Message{
+		Channel: plugin.ModListChannel,
+		Data:    modList,
+	}); err != nil {
+		return
+	}
+
+	h.mu.Lock()
+	h.mu.modListForwardedServer = serverConn
+	h.mu.Unlock()
 }
 
 func (h *clientConfigSessionHandler) setBrandChannel(channel string) *serverConnection {
@@ -305,6 +437,9 @@ func (h *clientConfigSessionHandler) enqueuePluginMessage(target *serverConnecti
 }
 
 func (h *clientConfigSessionHandler) flushQueuedPluginMessagesTo(serverConn *serverConnection) error {
+	if serverConn == nil || !serverConn.owned() {
+		return netmc.ErrClosedConn
+	}
 	smc, ok := serverConn.ensureConnected()
 	if !ok {
 		return netmc.ErrClosedConn
@@ -346,8 +481,33 @@ func (h *clientConfigSessionHandler) flushQueuedPluginMessagesTo(serverConn *ser
 	return nil
 }
 
+// packsAsked remembers that serverConn asks the client for its known packs.
+func (h *clientConfigSessionHandler) packsAsked(serverConn *serverConnection) {
+	h.mu.Lock()
+	h.mu.packsAskedBy = append(h.mu.packsAskedBy, serverConn)
+	h.mu.Unlock()
+}
+
+// packsAnswered returns the server the next known packs of the client are for.
+func (h *clientConfigSessionHandler) packsAnswered() (asker *serverConnection) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.mu.packsAskedBy) != 0 {
+		asker, h.mu.packsAskedBy = h.mu.packsAskedBy[0], h.mu.packsAskedBy[1:]
+	}
+	return asker
+}
+
 func (h *clientConfigSessionHandler) handleKnownPacks(p *config.KnownPacks, pc *proto.PacketContext) {
-	serverConn := h.player.connectionInFlightOrConnectedServer()
+	if asker := h.packsAnswered(); asker != nil {
+		// Never for another server: one that is lost meanwhile needs no answer, and
+		// the next one ends the connection for an answer it did not ask for.
+		if smc, ok := asker.ensureConnected(); ok {
+			_ = smc.WritePacket(p)
+		}
+		return
+	}
+	serverConn := h.player.configuringServer()
 	if serverConn == nil {
 		h.queueKnownPacks(p)
 		return
@@ -383,7 +543,7 @@ func (h *clientConfigSessionHandler) handleCookieResponse(p *cookie.CookieRespon
 	if !e.Allowed() {
 		return
 	}
-	smc, ok := h.player.connectionInFlightOrConnectedServer().ensureConnected()
+	smc, ok := h.player.configuringServer().ensureConnected()
 	if !ok {
 		return
 	}

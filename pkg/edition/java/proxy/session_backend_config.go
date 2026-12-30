@@ -15,6 +15,7 @@ import (
 	"go.minekube.com/gate/pkg/edition/java/proto/version"
 	"go.minekube.com/gate/pkg/edition/java/proxy/tablist"
 	"go.minekube.com/gate/pkg/gate/proto"
+	"go.uber.org/atomic"
 )
 
 // backendConfigSessionHandler is a special session handler that catches "last minute" disconnects.
@@ -25,6 +26,7 @@ type backendConfigSessionHandler struct {
 	requestCtx          *connRequestCxt
 	state               backendConfigSessionState
 	resourcePackToApply *ResourcePackInfo
+	finishedUpdate      atomic.Bool
 	log                 logr.Logger
 
 	nopSessionHandler
@@ -56,12 +58,12 @@ const (
 // HandlePacket handles incoming packets. It checks if the packet is known and if the connection should handle it.
 // It then switches on the type of the packet and calls the appropriate handler method.
 func (b *backendConfigSessionHandler) HandlePacket(pc *proto.PacketContext) {
+	if !b.shouldHandle() {
+		return
+	}
 	if !pc.KnownPacket() {
 		// forward unknown packet to player
 		b.forwardToPlayer(pc, nil)
-		return
-	}
-	if !b.shouldHandle() {
 		return
 	}
 	switch p := pc.Packet.(type) {
@@ -75,6 +77,11 @@ func (b *backendConfigSessionHandler) HandlePacket(pc *proto.PacketContext) {
 		b.handleRemoveResourcePackRequest(p)
 	case *config.FinishedUpdate:
 		b.handleFinishedUpdate(p)
+	case *config.KnownPacks:
+		if h, ok := b.serverConn.player.ActiveSessionHandler().(*clientConfigSessionHandler); ok {
+			h.packsAsked(b.serverConn)
+		}
+		b.forwardToPlayer(pc, nil)
 	case *config.TagsUpdate:
 		b.forwardToPlayer(pc, nil)
 	case *config.RegistrySync:
@@ -82,16 +89,26 @@ func (b *backendConfigSessionHandler) HandlePacket(pc *proto.PacketContext) {
 	case *plugin.Message:
 		b.handlePluginMessage(pc, p)
 	case *packet.Disconnect:
-		b.serverConn.disconnect()
-		// If the player receives a DisconnectPacket without a connection to a server in progress,
-		// it means that the backend server has kicked the player during reconfiguration
-		if b.serverConn.player.connectionInFlight() != nil {
+		// Resolve the in-flight connection request with the backend's own reason
+		// BEFORE closing the connection. disconnect() tears the session handler
+		// down synchronously, and Disconnected() resolves the request with the
+		// generic "unexpectedly disconnected from remote server" cause - losing
+		// the reason the backend actually kicked the player with. The other
+		// backend handlers (login, transition) already resolve first for exactly
+		// this reason.
+		if b.serverConn.player.connectionInFlight() == b.serverConn {
 			result := disconnectResultForPacket(b.log.V(1), p,
 				b.serverConn.player.Protocol(), b.serverConn.server, true,
 			)
 			b.requestCtx.result(result, nil)
+			b.serverConn.disconnect()
 		} else {
-			b.serverConn.player.handleDisconnect(b.serverConn.server, p, true)
+			// If the player receives a DisconnectPacket without a connection to a server in progress,
+			// it means that the backend server has kicked the player during reconfiguration
+			b.serverConn.disconnect()
+			if b.serverConn.claimPlayer() {
+				b.serverConn.player.handleDisconnectFrom(b.serverConn, b.serverConn.server, p, true)
+			}
 		}
 	case *packet.Transfer:
 		b.handleTransfer(p)
@@ -116,6 +133,11 @@ func (b *backendConfigSessionHandler) shouldHandle() bool {
 
 // Activated is called when the session handler is activated.
 func (b *backendConfigSessionHandler) Activated() {
+	// The same handler is reused when a proxy behind Gate reconfigures an already
+	// connected player on this backend connection (e.g. a /server switch on a
+	// Connect tunnel), so per-cycle state must reset like the client config
+	// handler's does.
+	b.finishedUpdate.Store(false)
 	player := b.serverConn.player
 	if player.Protocol() == version.Minecraft_1_20_2.Protocol {
 		b.resourcePackToApply = player.resourcePackHandler.FirstAppliedPack()
@@ -129,6 +151,12 @@ func (b *backendConfigSessionHandler) Disconnected() {
 	// visible as a generic disconnect.
 	b.serverConn.reportStalledBackend(b.log)
 	b.requestCtx.result(nil, errors.New("unexpectedly disconnected from remote server"))
+	if b.serverConn == b.serverConn.player.connectedServer() {
+		// The server the player is already on was reconfiguring them. Their
+		// connection request ended long ago, so nobody else moves them on.
+		b.serverConn.server.players.removeConn(b.serverConn, b.serverConn.player)
+		b.serverConn.failOver(b.log)
+	}
 }
 
 func (b *backendConfigSessionHandler) handleResourcePackRequest(p *packet.ResourcePackRequest) {
@@ -144,6 +172,10 @@ func (b *backendConfigSessionHandler) handleRemoveResourcePackRequest(p *packet.
 }
 
 func (b *backendConfigSessionHandler) handleFinishedUpdate(p *config.FinishedUpdate) {
+	if !b.finishedUpdate.CompareAndSwap(false, true) {
+		b.log.V(1).Info("ignoring duplicate backend FinishedUpdate")
+		return
+	}
 	smc, ok := b.serverConn.ensureConnected()
 	if !ok {
 		return
@@ -161,16 +193,60 @@ func (b *backendConfigSessionHandler) handleFinishedUpdate(p *config.FinishedUpd
 	}
 
 	smc.Reader().SetState(state.Play)
-	configHandler.handleBackendFinishUpdate(b.serverConn, p).ThenAccept(func(any) {
-		err := smc.WritePacket(&config.FinishedUpdate{})
-		if err != nil {
+	done := configHandler.handleBackendFinishUpdate(b.serverConn, p)
+	if done == nil {
+		err := errors.New("error writing backend finished update to client")
+		b.log.Error(err, "error handling finished update packet")
+		b.serverConn.disconnect()
+		b.requestCtx.result(nil, err)
+		return
+	}
+	done.ThenAccept(func(any) {
+		if !b.serverConn.owned() {
+			return
+		}
+		smc, ok := b.serverConn.ensureConnected()
+		if !ok {
+			return
+		}
+		reconfigured := b.serverConn == player.connectedServer()
+		failed := func(err error) {
 			b.log.Error(err, "error writing finished update packet")
+			if reconfigured {
+				b.serverConn.failOver(b.log)
+				return
+			}
 			b.serverConn.disconnect()
 			b.requestCtx.result(nil, fmt.Errorf("error writing finished update packet: %w", err))
+		}
+		if reconfigured {
+			// The client cleared the tab list. This has to be done before the backend
+			// is answered, as it sends the entries of the next server right away.
+			//  TODO: Restore changes done via TabList API
+			header, footer := player.tabList.HeaderFooter()
+			if err := tablist.SendHeaderFooter(player, header, footer); err != nil {
+				b.log.Error(err, "error sending tab list header/footer")
+			}
+			if err := player.tabList.RemoveAll(); err != nil {
+				b.log.Error(err, "error removing all tab list entries")
+			}
+		}
+		// This runs beside the read loop of the backend, which may answer with its
+		// JoinGame right away. So the packet is encoded now, while this is still the
+		// configuration, but only sent when the handler for the answer is in place.
+		if err := smc.BufferPacket(&config.FinishedUpdate{}); err != nil {
+			failed(err)
 			return
 		}
 
-		if b.serverConn == player.connectedServer() {
+		if reconfigured {
+			// This connection is a proxy behind Gate reconfiguring an already
+			// connected player on the same connection (e.g. a /server switch on a
+			// Connect tunnel). The switch's JoinGame will arrive on this
+			// connection right behind the configuration phase, so arm the one-shot
+			// that lets that legitimate JoinGame through instead of dropping it as
+			// a duplicate.
+			b.serverConn.switchJoinPending.Store(true)
 			if !smc.SwitchSessionHandler(state.Play) {
 				err := errors.New("failed to switch session handler")
 				b.log.Error(err, "expected to switch session handler to play state")
@@ -178,19 +254,8 @@ func (b *backendConfigSessionHandler) handleFinishedUpdate(p *config.FinishedUpd
 				b.requestCtx.result(nil, err)
 				return
 			}
-
-			header, footer := player.tabList.HeaderFooter()
-			err := tablist.SendHeaderFooter(player, header, footer)
-			if err != nil {
-				b.log.Error(err, "error sending tab list header/footer")
-				return
-			}
-
-			// The client cleared the tab list.
-			//  TODO: Restore changes done via TabList API
-			err = player.tabList.RemoveAll()
-			if err != nil {
-				b.log.Error(err, "error removing all tab list entries")
+			if err := smc.Flush(); err != nil {
+				failed(err)
 				return
 			}
 		} else {
@@ -199,6 +264,10 @@ func (b *backendConfigSessionHandler) handleFinishedUpdate(p *config.FinishedUpd
 					b.serverConn, b.requestCtx, b.proxy(),
 				),
 			)
+			if err := smc.Flush(); err != nil {
+				failed(err)
+				return
+			}
 		}
 
 		if player.resourcePackHandler.FirstAppliedPack() == nil && b.resourcePackToApply != nil {
@@ -213,8 +282,8 @@ func (b *backendConfigSessionHandler) handleTransfer(p *packet.Transfer) {
 
 func (b *backendConfigSessionHandler) handlePluginMessage(pc *proto.PacketContext, p *plugin.Message) {
 	if plugin.McBrand(p) {
-		_ = b.serverConn.player.WritePacket(plugin.RewriteMinecraftBrand(p,
-			b.serverConn.player.Protocol()))
+		_ = b.serverConn.player.WritePacket(b.proxy().rewriteServerBrand(
+			b.serverConn.player, p, b.serverConn.player.Protocol()))
 	} else {
 		bytes := pc.Payload
 		id, ok := b.proxy().ChannelRegistrar().FromID(p.Channel)
@@ -225,7 +294,11 @@ func (b *backendConfigSessionHandler) handlePluginMessage(pc *proto.PacketContex
 
 		// Handling this stuff async means that we should probably pause
 		// the connection while we toss this off into another pool
-		b.serverConn.connection.SetAutoReading(false)
+		conn := b.serverConn.conn()
+		if conn == nil {
+			return
+		}
+		conn.SetAutoReading(false)
 		event.FireParallel(b.proxy().Event(), &PluginMessageEvent{
 			source:     b.serverConn,
 			target:     b.serverConn.player,
@@ -238,7 +311,7 @@ func (b *backendConfigSessionHandler) handlePluginMessage(pc *proto.PacketContex
 					Data:    pme.Data(),
 				})
 			}
-			b.serverConn.connection.SetAutoReading(true)
+			conn.SetAutoReading(true)
 		})
 	}
 }
@@ -304,11 +377,15 @@ func (b *backendConfigSessionHandler) forwardToPlayer(packetContext *proto.Packe
 
 // forwardToServer forwards packets to the server. It prefers PacketContext over Packet.
 func (b *backendConfigSessionHandler) forwardToServer(packetContext *proto.PacketContext, packet proto.Packet) {
-	if packetContext == nil {
-		_ = b.serverConn.connection.WritePacket(packet)
+	conn := b.serverConn.conn()
+	if conn == nil {
 		return
 	}
-	_ = b.serverConn.connection.Write(packetContext.Payload)
+	if packetContext == nil {
+		_ = conn.WritePacket(packet)
+		return
+	}
+	_ = conn.Write(packetContext.Payload)
 }
 
 // proxy returns the Proxy of the player.

@@ -6,6 +6,7 @@ import (
 	"reflect"
 
 	"github.com/go-logr/logr"
+	"go.minekube.com/common/minecraft/component"
 	"go.minekube.com/gate/pkg/edition/java/proto/packet/chat"
 	"go.minekube.com/gate/pkg/edition/java/proto/packet/config"
 	"go.minekube.com/gate/pkg/edition/java/proto/packet/cookie"
@@ -57,15 +58,28 @@ func newBackendPlaySessionHandler(serverConn *serverConnection) (netmc.SessionHa
 }
 
 func (b *backendPlaySessionHandler) HandlePacket(pc *proto.PacketContext) {
+	if !b.shouldHandle() {
+		return
+	}
 	if !pc.KnownPacket() {
 		// forward unknown packet to player
 		b.forwardToPlayer(pc, nil)
 		return
 	}
-	if !b.shouldHandle() {
-		return
-	}
 	switch p := pc.Packet.(type) {
+	case *packet.JoinGame:
+		// A second JoinGame on an established backend connection is only
+		// legitimate when a proxy-style reconfiguration cycle just completed on
+		// this same connection (the backend is a proxy behind Gate, e.g. a Connect
+		// tunnel, switching the player to another of its own servers): the client
+		// was moved into CONFIGURATION and this is the new server's JoinGame.
+		// Otherwise it is a duplicate; re-joining would resend the client switch
+		// sequence.
+		if !b.serverConn.switchJoinPending.CompareAndSwap(true, false) {
+			b.log.V(1).Info("ignoring duplicate JoinGame from backend")
+			return
+		}
+		b.forwardToPlayer(pc, nil)
 	case *packet.KeepAlive:
 		b.handleKeepAlive(p, pc)
 	case *config.StartUpdate:
@@ -77,7 +91,7 @@ func (b *backendPlaySessionHandler) HandlePacket(pc *proto.PacketContext) {
 	case *plugin.Message:
 		b.handlePluginMessage(p, pc)
 	case *packet.AvailableCommands:
-		b.handleAvailableCommands(p)
+		b.handleAvailableCommands(p, pc)
 	case *packet.TabCompleteResponse:
 		b.playerSessionHandler.handleTabCompleteResponse(p)
 	case *legacytablist.PlayerListItem:
@@ -118,7 +132,7 @@ func (b *backendPlaySessionHandler) shouldHandle() bool {
 }
 
 func (b *backendPlaySessionHandler) Activated() {
-	b.serverConn.server.players.add(b.serverConn.player)
+	b.serverConn.server.players.addConn(b.serverConn, b.serverConn.player)
 	if b.proxy().config().BungeePluginChannelEnabled {
 		serverMc, ok := b.serverConn.ensureConnected()
 		if ok {
@@ -130,16 +144,74 @@ func (b *backendPlaySessionHandler) Activated() {
 }
 
 func (b *backendPlaySessionHandler) Disconnected() {
-	b.serverConn.server.players.remove(b.serverConn.player)
-	if b.serverConn.gracefulDisconnect.Load() || b.exceptionTriggered.Load() {
+	// Removal is scoped to this connection: an obsolete connection's teardown
+	// must not evict a newer registration on the same backend server.
+	b.serverConn.server.players.removeConn(b.serverConn, b.serverConn.player)
+	if b.exceptionTriggered.Load() {
 		return
 	}
-	if b.proxy().Config().FailoverOnUnexpectedServerDisconnect {
-		b.serverConn.player.handleDisconnectWithReason(b.serverConn.server,
-			internalServerConnectionError, true)
-	} else {
-		b.serverConn.player.Disconnect(internalServerConnectionError)
+	b.serverConn.failOver(b.log)
+}
+
+// claimPlayer reports whether the caller is the one to take care of the player
+// after their current server kicked them or was lost. The kick, the end of the
+// connection and a failed write can all notice it, at the same time and on
+// different goroutines, but the player must be moved on only once.
+func (s *serverConnection) claimPlayer() bool {
+	return s.playerMovedOn.CompareAndSwap(false, true)
+}
+
+// failOver moves the player on after the connection to the server they are on
+// was lost: to another server if there is one, or out of the proxy.
+func (s *serverConnection) failOver(log logr.Logger) {
+	if s.gracefulDisconnect.Load() {
+		return
 	}
+	if (s.player.supersededBy(s) && s.player.connectedServer() != s) || !s.player.Active() {
+		// Stale backend teardown: never fail over or disconnect the player
+		// because of a connection they have already left.
+		s.disconnect()
+		return
+	}
+	if !s.claimPlayer() {
+		return
+	}
+	// If Gate itself ended this connection on a configured budget, say so
+	// instead of reporting an internal error: it is the difference between "the
+	// server stopped responding" and "the proxy broke".
+	var reason component.Component = internalServerConnectionError
+	if kind, budget, ok := netmc.DeadlineClose(s.conn()); ok {
+		reason = backendDeadlineReason(kind)
+		log.Info("backend connection closed on a configured deadline",
+			"closeKind", string(kind), "budget", budget,
+			"backend", s.server.ServerInfo().Name())
+	}
+	s.disconnect()
+	if !s.player.proxy.Config().FailoverOnUnexpectedServerDisconnect {
+		var disconnect func()
+		disconnect = func() {
+			if !s.player.leftBehind(s, disconnect) {
+				s.player.Disconnect(reason)
+			}
+		}
+		disconnect()
+		return
+	}
+	// This can run on the client's reader, when it was a write of it that found the
+	// connection closed. The next server waits for answers of the client, so the
+	// reader must go on.
+	go s.player.handleDisconnectWithReasonFrom(s, s.server, reason, true)
+}
+
+// backendDeadlineReason is the reason a player is shown when Gate closed the
+// backend connection on one of its configured deadlines.
+func backendDeadlineReason(kind netmc.DeadlineKind) component.Component {
+	if kind == netmc.DeadlineWrite {
+		// The backend stopped draining what we send it.
+		return backendStoppedAcceptingData
+	}
+	// The backend stopped sending anything at all.
+	return backendStoppedResponding
 }
 
 func (b *backendPlaySessionHandler) handleKeepAlive(p *packet.KeepAlive, pc *proto.PacketContext) {
@@ -149,10 +221,15 @@ func (b *backendPlaySessionHandler) handleKeepAlive(p *packet.KeepAlive, pc *pro
 
 func (b *backendPlaySessionHandler) handleDisconnect(p *packet.Disconnect) {
 	b.serverConn.disconnect()
-	b.serverConn.player.handleDisconnect(b.serverConn.server, p, true)
+	if b.serverConn.claimPlayer() {
+		b.serverConn.player.handleDisconnectFrom(b.serverConn, b.serverConn.server, p, true)
+	}
 }
 
 func (b *backendPlaySessionHandler) handleStartUpdate(_ *config.StartUpdate) {
+	// A new reconfiguration cycle begins; a pending switch JoinGame from an
+	// earlier cycle is stale until this cycle's configuration actually finishes.
+	b.serverConn.switchJoinPending.Store(false)
 	smc, ok := b.serverConn.ensureConnected()
 	if !ok {
 		return
@@ -163,7 +240,11 @@ func (b *backendPlaySessionHandler) handleStartUpdate(_ *config.StartUpdate) {
 }
 
 func (b *backendPlaySessionHandler) handleClientSettings(p *packet.ClientSettings) {
-	if err := b.serverConn.connection.WritePacket(p); err != nil {
+	conn := b.serverConn.conn()
+	if conn == nil {
+		return
+	}
+	if err := conn.WritePacket(p); err != nil {
 		b.log.V(1).Error(err, "error writing ClientSettings packet to server")
 	}
 }
@@ -201,7 +282,7 @@ func (b *backendPlaySessionHandler) handlePluginMessage(packet *plugin.Message, 
 			return
 		}
 		serverVersion := serverMc.Protocol()
-		rewritten := plugin.RewriteMinecraftBrand(packet, serverVersion)
+		rewritten := b.proxy().rewriteServerBrand(b.serverConn.player, packet, serverVersion)
 		b.forwardToPlayer(nil, rewritten)
 		return
 	}
@@ -432,6 +513,9 @@ func handleTransfer(p *packet.Transfer, player Player, log logr.Logger, mgr even
 			err = player.WritePacket(&packet.Transfer{
 				Host: host,
 				Port: int(port),
+				// 26.4+: the properties the client appends to the handshake host
+				// of its next connection travel with the transfer.
+				Properties: p.Properties,
 			})
 			if err != nil {
 				log.V(1).Error(err, "error sending Transfer packet to player")
@@ -459,7 +543,21 @@ func (b *backendPlaySessionHandler) handleRemovePlayerInfo(p *playerinfo.Remove,
 	b.forwardToPlayer(pc, nil)
 }
 
-func (b *backendPlaySessionHandler) handleAvailableCommands(p *packet.AvailableCommands) {
+func (b *backendPlaySessionHandler) handleAvailableCommands(p *packet.AvailableCommands, pc *proto.PacketContext) {
+	if p.Raw != nil {
+		// The backend sent a command tree this proxy cannot parse (a modded
+		// argument-type identifier outside the vanilla table, or a tree that
+		// desyncs our codecs). The proxy does not need to understand a tree to
+		// forward it, so the client gets the backend's bytes untouched: no proxy
+		// command injection and no PlayerAvailableCommandsEvent, but the session
+		// survives. Closing the backend connection here is what kicked players
+		// from modded servers ~1 s after placement.
+		b.log.Info("backend command tree could not be decoded, forwarding it verbatim",
+			"player", b.serverConn.player.Username(), "error", p.DecodeErr)
+		b.forwardToPlayer(pc, p)
+		return
+	}
+
 	rootNode := p.RootNode
 	if b.proxy().config().AnnounceProxyCommands {
 		// Inject commands from the proxy.
@@ -537,13 +635,17 @@ func (b *backendPlaySessionHandler) handleCookieRequest(p *cookie.CookieRequest)
 // since we already have the packet's payload we can simply forward it on,
 // instead of encoding a Packet again each time.
 //
-// This increases throughput & decreases CPU and memory usage
+// This increases throughput & decreases CPU and memory usage.
+//
+// The payload is written coalesced: a backend sends a tick's packets as a
+// burst, and flushing each forwarded packet on its own costs a syscall and a
+// TCP segment per packet, which dominated the CPU of small proxy machines.
 func (b *backendPlaySessionHandler) forwardToPlayer(packetContext *proto.PacketContext, packet proto.Packet) {
 	if packetContext == nil {
 		_ = b.serverConn.player.WritePacket(packet)
 		return
 	}
-	_ = b.serverConn.player.Write(packetContext.Payload)
+	_ = b.serverConn.player.WriteCoalesced(packetContext.Payload)
 }
 
 func (b *backendPlaySessionHandler) proxy() *Proxy {

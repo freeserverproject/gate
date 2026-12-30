@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"reflect"
+	"sync"
 	"time"
 
 	"go.minekube.com/gate/pkg/edition/java/internal/velocity"
@@ -28,13 +29,21 @@ import (
 type backendLoginSessionHandler struct {
 	*sessionHandlerDeps
 
-	serverConn    *serverConnection
-	requestCtx    *connRequestCxt
-	listenDoneCtx chan struct{}
-	stallDoneCtx  chan struct{}
-	log           logr.Logger
+	serverConn *serverConnection
+	requestCtx *connRequestCxt
+	listenDone backendListenDone
+	log        logr.Logger
 
 	informationForwarded atomic.Bool
+	// finished claims the login phase's terminal transition (success or
+	// failure) so the context-cancellation watcher cannot later disconnect a
+	// login that has already completed or moved on.
+	finished atomic.Bool
+
+	// pendingCompressionThreshold is the threshold the 26.4+ backend announced in
+	// SetCompression. Since 26.4 that packet only announces it; the backend's
+	// LoginSuccess or ApplyOptions says when to switch compression on.
+	pendingCompressionThreshold int
 }
 
 var _ netmc.SessionHandler = (*backendLoginSessionHandler)(nil)
@@ -45,63 +54,60 @@ func newBackendLoginSessionHandler(
 	sessionHandlerDeps *sessionHandlerDeps,
 ) netmc.SessionHandler {
 	return &backendLoginSessionHandler{
-		serverConn:         serverConn,
-		requestCtx:         requestCtx,
-		log:                serverConn.log.WithName("backendLoginSession"),
-		sessionHandlerDeps: sessionHandlerDeps,
+		pendingCompressionThreshold: -1,
+		serverConn:                  serverConn,
+		requestCtx:                  requestCtx,
+		log:                         serverConn.log.WithName("backendLoginSession"),
+		sessionHandlerDeps:          sessionHandlerDeps,
 	}
 }
 
 func (b *backendLoginSessionHandler) Activated() {
-	b.listenDoneCtx = make(chan struct{})
-	b.stallDoneCtx = make(chan struct{})
-	// While the login is waiting, a backend that never sends a packet is
-	// invisible: the connection layer's read deadline is far longer than the
-	// configured readTimeout, so the join just sits there.
-	go b.reportSilentBackendAfterReadTimeout()
+	done := b.listenDone.start()
+	if done == nil {
+		return // deactivated before this late activation ran
+	}
 	go func() {
 		select {
-		case <-b.listenDoneCtx:
+		case <-done:
 		case <-b.requestCtx.Done():
 			// We must check again since request context
 			// may be canceled before Deactivated() was run.
 			select {
-			case <-b.listenDoneCtx:
+			case <-done:
 				return
 			default:
-				b.requestCtx.result(nil, errors.New(
-					"context deadline exceeded while logging into backend server"))
-				b.serverConn.disconnect()
 			}
+			if !b.finishLogin() {
+				return // login already completed or failed
+			}
+			b.requestCtx.result(nil, errors.New(
+				"context deadline exceeded while logging into backend server"))
+			b.serverConn.disconnect()
 		}
 	}()
 }
 
-// reportSilentBackendAfterReadTimeout logs once when the backend has not sent a
-// single packet within the configured read timeout, while Gate is still waiting
-// for it. It logs only; it does not close, kick or shorten anything.
-func (b *backendLoginSessionHandler) reportSilentBackendAfterReadTimeout() {
-	readTimeout := time.Duration(b.config().ReadTimeout)
-	if readTimeout <= 0 {
-		return
-	}
-	timer := time.NewTimer(readTimeout)
-	defer timer.Stop()
-	select {
-	case <-b.stallDoneCtx:
-		return
-	case <-timer.C:
-	}
-	b.serverConn.reportSilentBackend(b.log)
+func (b *backendLoginSessionHandler) Deactivated() {
+	b.listenDone.stop()
 }
 
-func (b *backendLoginSessionHandler) Deactivated() {
-	if b.listenDoneCtx != nil {
-		close(b.listenDoneCtx)
+// finishLogin atomically claims the login phase's terminal transition. It
+// reports false when another path already claimed it, making late watcher and
+// success transitions no-ops against each other.
+func (b *backendLoginSessionHandler) finishLogin() bool {
+	return b.finished.CompareAndSwap(false, true)
+}
+
+// failLogin claims the terminal transition, fails the waiting connection
+// request and closes the backend connection. It is a no-op if login already
+// finished through another path.
+func (b *backendLoginSessionHandler) failLogin(err error) {
+	if !b.finishLogin() {
+		return
 	}
-	if b.stallDoneCtx != nil {
-		close(b.stallDoneCtx)
-	}
+	b.requestCtx.result(nil, err)
+	b.serverConn.disconnect()
 }
 
 func (b *backendLoginSessionHandler) HandlePacket(pc *proto.PacketContext) {
@@ -118,8 +124,10 @@ func (b *backendLoginSessionHandler) HandlePacket(pc *proto.PacketContext) {
 		b.handleEncryptionRequest()
 	case *packet.SetCompression:
 		b.handleSetCompression(p)
+	case *packet.ApplyOptions:
+		b.handleApplyOptions(p)
 	case *packet.ServerLoginSuccess:
-		b.handleServerLoginSuccess()
+		b.handleServerLoginSuccess(p)
 	case *cookie.CookieStore:
 		b.log.Info("can only store cookie in CONFIGURATION or PLAY protocol")
 	default:
@@ -161,11 +169,12 @@ func (b *backendLoginSessionHandler) handleLoginPluginMessage(p *packet.LoginPlu
 			b.serverConn.disconnect()
 			return
 		}
-		if mc.WritePacket(&packet.LoginPluginResponse{
+		if err := mc.WritePacket(&packet.LoginPluginResponse{
 			ID:      p.ID,
 			Success: true,
 			Data:    forwardingData,
-		}) != nil {
+		}); err != nil {
+			b.failLogin(err)
 			return
 		}
 		b.informationForwarded.Store(true)
@@ -205,10 +214,12 @@ func (b *backendLoginSessionHandler) handleLoginPluginMessage(p *packet.LoginPlu
 
 	// Don't understand, fire event if we have subscribers
 	if !b.eventMgr.HasSubscriber(&ServerLoginPluginMessageEvent{}) {
-		_ = mc.WritePacket(&packet.LoginPluginResponse{
+		if err := mc.WritePacket(&packet.LoginPluginResponse{
 			ID:      p.ID,
 			Success: false,
-		})
+		}); err != nil {
+			b.failLogin(err)
+		}
 		return
 	}
 
@@ -225,17 +236,21 @@ func (b *backendLoginSessionHandler) handleLoginPluginMessage(p *packet.LoginPlu
 	}
 	b.eventMgr.Fire(e)
 	if e.Result().Allowed() {
-		_ = mc.WritePacket(&packet.LoginPluginResponse{
+		if err := mc.WritePacket(&packet.LoginPluginResponse{
 			ID:      p.ID,
 			Success: true,
 			Data:    e.Result().Response,
-		})
+		}); err != nil {
+			b.failLogin(err)
+		}
 		return
 	}
-	_ = mc.WritePacket(&packet.LoginPluginResponse{
+	if err := mc.WritePacket(&packet.LoginPluginResponse{
 		ID:      p.ID,
 		Success: false,
-	})
+	}); err != nil {
+		b.failLogin(err)
+	}
 }
 
 func (b *backendLoginSessionHandler) handleDisconnect(p *packet.Disconnect) {
@@ -244,21 +259,66 @@ func (b *backendLoginSessionHandler) handleDisconnect(p *packet.Disconnect) {
 	b.serverConn.disconnect()
 }
 
-func (b *backendLoginSessionHandler) handleSetCompression(packet *packet.SetCompression) {
+func (b *backendLoginSessionHandler) handleSetCompression(setCompression *packet.SetCompression) {
 	conn, ok := b.serverConn.ensureConnected()
-	if ok {
-		if err := conn.SetCompressionThreshold(packet.Threshold); err != nil {
-			b.requestCtx.result(nil, err)
-			b.serverConn.disconnect()
-		}
+	if !ok {
+		return
+	}
+	if conn.Protocol().GreaterEqual(version.Minecraft_26_4) {
+		// 26.4 only announces the threshold here; LoginSuccess or ApplyOptions says
+		// whether and when to switch compression on.
+		b.pendingCompressionThreshold = setCompression.Threshold
+		return
+	}
+	if err := conn.SetCompressionThreshold(setCompression.Threshold); err != nil {
+		b.requestCtx.result(nil, err)
+		b.serverConn.disconnect()
 	}
 }
+
+// handleApplyOptions answers a 26.4+ backend that asks for connection options,
+// which vanilla only does for encryption (an online-mode backend, which Gate
+// cannot proxy) and compression.
+func (b *backendLoginSessionHandler) handleApplyOptions(applyOptions *packet.ApplyOptions) {
+	if packet.IsEncryptionOption(applyOptions.Options) {
+		b.requestCtx.result(nil, ErrServerOnlineMode)
+		b.serverConn.disconnect()
+		return
+	}
+	conn, ok := b.serverConn.ensureConnected()
+	if !ok {
+		return
+	}
+	if err := conn.WritePacket(&packet.OptionsApplied{}); err != nil {
+		b.requestCtx.result(nil, err)
+		b.serverConn.disconnect()
+		return
+	}
+	if !packet.IsCompressionOption(applyOptions.Options) {
+		return
+	}
+	if b.pendingCompressionThreshold < 0 {
+		b.requestCtx.result(nil, errors.New("backend asked for compression without announcing a threshold"))
+		b.serverConn.disconnect()
+		return
+	}
+	if err := conn.SetCompressionThreshold(b.pendingCompressionThreshold); err != nil {
+		b.requestCtx.result(nil, err)
+		b.serverConn.disconnect()
+	}
+}
+
+var errClientNotReady = errors.New("the last server did not end the configuration of the player in time")
 
 var velocityIpForwardingFailure = &component.Text{
 	Content: "Your server did not send a forwarding request to the proxy. Is velocity forwarding set up correctly?",
 }
 
-func (b *backendLoginSessionHandler) handleServerLoginSuccess() {
+func (b *backendLoginSessionHandler) handleServerLoginSuccess(success *packet.ServerLoginSuccess) {
+	if !b.finishLogin() {
+		return
+	}
+	successOptions := success.Options
 	if b.config().Forwarding.Mode == config.VelocityForwardingMode && !b.informationForwarded.Load() {
 		b.requestCtx.result(disconnectResult(velocityIpForwardingFailure, b.serverConn.server, true), nil)
 		b.serverConn.disconnect()
@@ -328,6 +388,19 @@ func (b *backendLoginSessionHandler) handleServerLoginSuccess() {
 			fail(err)
 			return
 		}
+		if serverMc.Protocol().GreaterEqual(version.Minecraft_26_4) &&
+			packet.IsCompressionOption(successOptions) {
+			if b.pendingCompressionThreshold < 0 {
+				fail(errors.New("backend asked for compression in LoginSuccess without announcing a threshold"))
+				return
+			}
+			// LoginAcknowledged above was the last uncompressed packet; the backend
+			// only answers once it has it, so both directions switch over here.
+			if err := serverMc.SetCompressionThreshold(b.pendingCompressionThreshold); err != nil {
+				fail(err)
+				return
+			}
+		}
 		serverMc.SetActiveSessionHandler(state.Config, sh)
 		player := b.serverConn.player
 		if pkt := player.ClientSettingsPacket(); pkt != nil {
@@ -338,20 +411,61 @@ func (b *backendLoginSessionHandler) handleServerLoginSuccess() {
 			}
 		}
 
-		ash := player.ActiveSessionHandler()
-		if csh, ok := ash.(*clientConfigSessionHandler); ok {
-			if err = csh.flushQueuedPluginMessagesTo(b.serverConn); err != nil {
-				fail(err)
+		// Nothing of this configuration may reach the client before it is in its
+		// configuration as well.
+		serverMc.SetAutoReading(false)
+		var start func()
+		// The client may still belong to the last server, or has to answer to the end of
+		// its configuration. It is in play then, so it has to be sent back.
+		waits := func(csh *clientConfigSessionHandler) bool {
+			var once sync.Once
+			if !csh.awaitTurn(b.serverConn, func() {
+				once.Do(func() {
+					if b.serverConn.active() {
+						start()
+					}
+				})
+			}) {
+				return false
+			}
+			// The last server may never end it, and the request may have no deadline.
+			// Nothing is read from this server meanwhile, not even that it is gone.
+			time.AfterFunc(time.Duration(b.config().ConnectionTimeout), func() {
+				once.Do(func() { fail(errClientNotReady) })
+			})
+			return true
+		}
+		start = func() {
+			switch csh := player.ActiveSessionHandler().(type) {
+			case *clientConfigSessionHandler:
+				if waits(csh) {
+					return
+				}
+				if err := csh.flushQueuedPluginMessagesTo(b.serverConn); err != nil {
+					fail(err)
+					return
+				}
+			case *clientPlaySessionHandler:
+				csh.doSwitch().ThenAccept(func(any) {
+					// The last server may have ended its configuration just before it was left
+					switch now := player.ActiveSessionHandler().(type) {
+					case *clientConfigSessionHandler:
+						if waits(now) {
+							return
+						}
+					case *clientPlaySessionHandler:
+						if now != csh && b.serverConn.active() {
+							start()
+							return
+						}
+					}
+					serverMc.SetAutoReading(true)
+				})
 				return
 			}
+			serverMc.SetAutoReading(true)
 		}
-		csh, ok := ash.(*clientPlaySessionHandler)
-		if ok {
-			serverMc.SetAutoReading(false)
-			csh.doSwitch().ThenAccept(func(any) {
-				serverMc.SetAutoReading(true)
-			})
-		}
+		start()
 	}
 }
 
